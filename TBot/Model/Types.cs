@@ -1413,7 +1413,7 @@ namespace Tbot.Model {
 			} else {
 				string timeStr = (Endtime > 60) ? $"{Endtime / 60}m{Endtime % 60}s" : $"{Endtime}s";
 				return	$"Item: {CurrentItem} ending in \"{timeStr}\". \n" +
-						$"CurrentBid: {CurrentBid} by \"{HighestBidderUserID}\". \n" +
+						$"CurrentBid: {CurrentBid} by \"{HighestBidder}\" (ID:{HighestBidderUserID}). \n" +
 						$"AlreadyBid: {AlreadyBid} would require a MinimumBid of \"{MinimumBid}\"\n" +
 						$"NumBids: {NumBids}.";
 			}
