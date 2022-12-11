@@ -24,6 +24,8 @@ namespace Tbot.Workers {
 		private SemaphoreSlim _sem = new SemaphoreSlim(1, 1);
 		private AsyncTimer _timer = null;
 
+		protected IWorkerFactory _workerFactory;
+
 		public TimeSpan DueTime {
 			get {
 				return (_timer != null) ? _timer.DueTime : TimeSpan.Zero;
