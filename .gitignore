@@ -350,3 +350,6 @@ healthchecksdb
 
 # Runtime data created by AutoFarm and other workers
 data/
+
+# credenciais reais da instancia
+TBot/instance_settings.json
