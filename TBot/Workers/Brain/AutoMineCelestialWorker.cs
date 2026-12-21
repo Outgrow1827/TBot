@@ -18,6 +18,7 @@ using TBot.Ogame.Infrastructure.Models;
 namespace Tbot.Workers.Brain {
 	public class AutoMineCelestialWorker : CelestialWorkerBase {
 
+		private AbandonFailureStore _abandonFailures;
 		private readonly ICalculationService _calculationService;
 		private readonly IFleetScheduler _fleetScheduler;
 		private readonly IOgameService _ogameService;
@@ -90,7 +91,6 @@ namespace Tbot.Workers.Brain {
 					MaxDaysOfInvestmentReturn = (float) _tbotInstance.InstanceSettings.Brain.AutoMine.MaxDaysOfInvestmentReturn,
 					DepositHours = (int) _tbotInstance.InstanceSettings.Brain.AutoMine.DepositHours,
 					BuildDepositIfFull = (bool) _tbotInstance.InstanceSettings.Brain.AutoMine.BuildDepositIfFull,
-					DeutToLeaveOnMoons = (int) _tbotInstance.InstanceSettings.Brain.AutoMine.DeutToLeaveOnMoons,
 					BuildSolarSatellites = (bool) _tbotInstance.InstanceSettings.Brain.AutoMine.BuildSolarSatellites
 				};
 				Fields fieldsSettings = new() {
@@ -161,6 +161,12 @@ namespace Tbot.Workers.Brain {
 				celestial = await _tbotOgameBridge.UpdatePlanet(celestial, UpdateTypes.Ships);
 				celestial = await _tbotOgameBridge.UpdatePlanet(celestial, UpdateTypes.LFBonuses);
 				celestial = await _tbotOgameBridge.UpdatePlanet(celestial, UpdateTypes.LFBuildings);
+				// UpdatePlanet swallows read failures and leaves the data null, which later crashes the build decision.
+				if (celestial.Resources == null || celestial.Ships == null || celestial.Buildings == null || celestial.Facilities == null || celestial.Constructions == null || celestial.Productions == null) {
+					DoLog(LogLevel.Warning, $"Skipping AutoMine on {celestial.ToString()}: planet data could not be read, retrying later.");
+					delay = true;
+					return;
+				}
 				Planet abaCelestial = await _tbotOgameBridge.UpdatePlanet(celestial, UpdateTypes.Fast) as Planet;
 				_tbotInstance.UserData.celestials = await _tbotOgameBridge.UpdateCelestials();
 				if (
@@ -189,7 +195,9 @@ namespace Tbot.Workers.Brain {
 					// typical MinFields threshold, so without this guard it is flagged for abandonment forever.
 					int homePlanetId = _calculationService.GetHomePlanetId(_tbotInstance.UserData.celestials);
 					if (celestial.ID != homePlanetId && _tbotInstance.UserData.celestials.Count > 1 && celestial.Coordinate.Type == Celestials.Planet && celestial.Fields.Built == 0 && (bool) _tbotInstance.InstanceSettings.AutoColonize.Abandon.Active) {
-						if (abaCelestial != null && _calculationService.ShouldAbandon(celestial as Planet, celestial.Fields.Total, abaCelestial.Temperature.Max, fieldsSettings, temperaturesSettings)) {
+						_abandonFailures ??= await AbandonFailureStore.Load(_tbotInstance.InstanceSettingsPath, _tbotInstance.InstanceAlias);
+						// A planet whose abandon was refused is kept and built on, otherwise it would be skipped forever.
+						if (abaCelestial != null && _calculationService.ShouldAbandon(celestial as Planet, celestial.Fields.Total, abaCelestial.Temperature.Max, fieldsSettings, temperaturesSettings) && !await _abandonFailures.IsMarked(celestial.ID)) {
 							DoLog(LogLevel.Debug, $"Skipping {celestial.ToString()}: planet should be abandoned.");
 							//DoLog(LogLevel.Debug, $"Because: cases -> {abaCelestial.Fields.Total.ToString()}/{fieldsSettings.Total.ToString()}, MinimumTemp -> {abaCelestial.Temperature.Max.ToString()}>={temperaturesSettings.Min.ToString()}, MaximumTemp -> {abaCelestial.Temperature.Max.ToString()}<={temperaturesSettings.Max.ToString()}");
 							return;
@@ -236,8 +244,7 @@ namespace Tbot.Workers.Brain {
 					}
 
 					Resources xCostBuildable = _calculationService.CalcPrice(buildable, level, celestial.LFBonuses);
-					if (celestial is Moon)
-						xCostBuildable.Deuterium += (long) autoMinerSettings.DeutToLeaveOnMoons;
+					xCostBuildable.Deuterium += LeaveDeutPolicy.ForTransport(_tbotInstance.InstanceSettings.Brain, celestial is Moon);
 
 					if (buildable == Buildables.Terraformer) {
 						if (xCostBuildable.Energy > celestial.ResourcesProduction.Energy.CurrentProduction) {
@@ -458,7 +465,7 @@ namespace Tbot.Workers.Brain {
 												long originCapacity = _calculationService.CalcFleetCapacity(ships, _tbotInstance.UserData.serverData, _tbotInstance.UserData.researches.HyperspaceTechnology, origin.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
 												// DeutToLeaveOnMoons must also survive this flight's own fuel draw, not just the
 												// payload sizing - see SendFleet's deutToLeave parameter.
-												long originDeutToLeave = origin.Coordinate.Type == Celestials.Moon ? (long) _tbotInstance.InstanceSettings.Brain.Transports.DeutToLeaveOnMoons : 0;
+												long originDeutToLeave = LeaveDeutPolicy.ForTransport(_tbotInstance.InstanceSettings.Brain, origin.Coordinate.Type == Celestials.Moon);
 												if (originCapacity >= missingResources.TotalResources) {
 													fleetId = await _fleetScheduler.SendFleet(origin, ships, celestial.Coordinate, Missions.Transport, Speeds.HundredPercent, missingResources, deutToLeave: originDeutToLeave);
 													if (fleetId == (int) SendFleetCode.AfterSleepTime) {
@@ -505,7 +512,7 @@ namespace Tbot.Workers.Brain {
 											}
 								TransportSettings transportsSettings = new((bool) _tbotInstance.InstanceSettings.Brain.Transports.Active,
 									preferredShip,
-									(long) _tbotInstance.InstanceSettings.Brain.Transports.DeutToLeaveOnMoons,
+									LeaveDeutPolicy.ForTransport(_tbotInstance.InstanceSettings.Brain, true),
 									(bool) _tbotInstance.InstanceSettings.Brain.Transports.RoundResources,
 									(int) (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.Brain.Transports, "RoundTo") ? _tbotInstance.InstanceSettings.Brain.Transports.RoundTo : 1000),
 									(bool) _tbotInstance.InstanceSettings.Brain.Transports.SendToTheMoonIfPossible,
@@ -518,7 +525,8 @@ namespace Tbot.Workers.Brain {
 										(long) _tbotInstance.InstanceSettings.Brain.Transports.MultipleOrigins.MinimumResourcesToSend,
 										(bool) _tbotInstance.InstanceSettings.Brain.Transports.MultipleOrigins.PriorityToProximityOverQuantity,
 										celestialsToExclude),
-										(bool) _tbotInstance.InstanceSettings.Brain.Transports.StockpileForRoundTrip);
+										(bool) _tbotInstance.InstanceSettings.Brain.Transports.StockpileForRoundTrip,
+									deutToLeaveOnPlanets: LeaveDeutPolicy.ForTransport(_tbotInstance.InstanceSettings.Brain, false));
 
 											
 											Celestial destination;
@@ -564,7 +572,7 @@ namespace Tbot.Workers.Brain {
 												// actually sitting at this origin, not just the single configured CargoType -
 												// matches the capacity estimate CalcMultipleOrigin used to pick this origin.
 												var ships = _calculationService.CalcCargoShipsForPayload(shipmentOrigin.Ships, shipmentAmount, _tbotInstance.UserData.researches.HyperspaceTechnology, _tbotInstance.UserData.serverData, shipmentOrigin.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
-												long shipmentOriginDeutToLeave = shipmentOrigin.Coordinate.Type == Celestials.Moon ? (long) _tbotInstance.InstanceSettings.Brain.Transports.DeutToLeaveOnMoons : 0;
+												long shipmentOriginDeutToLeave = LeaveDeutPolicy.ForTransport(_tbotInstance.InstanceSettings.Brain, shipmentOrigin.Coordinate.Type == Celestials.Moon);
 												if (shipmentOrigin.Coordinate.IsSame(destination.Coordinate) && transportsSettings.SendToTheMoonIfPossible && destination.Coordinate.Type == Celestials.Moon)
 													fleetId = await _fleetScheduler.SendFleet(shipmentOrigin, ships, celestial.Coordinate, Missions.Transport, Speeds.HundredPercent, shipmentAmount, deutToLeave: shipmentOriginDeutToLeave);
 												else

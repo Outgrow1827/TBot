@@ -20,6 +20,8 @@ namespace TBot.Ogame.Infrastructure.Enums {
 			Feature.AutoFarm,
 			Feature.Expeditions,
 			Feature.AutoDiscovery,
+			Feature.AutoAnomaly,
+			Feature.ControlCentreAutoResearch,
 			Feature.Colonize,
 			Feature.Harvest,
 			Feature.SleepMode,

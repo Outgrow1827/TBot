@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace TBot.Model {
 	public readonly record struct JumpGateTarget(int Galaxy, int System, int Position);
@@ -8,25 +9,22 @@ namespace TBot.Model {
 	public static class JumpGateTargetResolver {
 		public static List<JumpGateTarget> ResolveAll(IDictionary<string, object> settings) {
 			if (settings == null || !settings.TryGetValue("Target", out var rawTarget) || rawTarget == null)
-				throw new InvalidOperationException("Brain.AutoFleetJumpGate.Target settings are missing.");
+				throw new InvalidOperationException("Defender.AutoFleetJumpGate.Target settings are missing.");
 
 			var results = new List<JumpGateTarget>();
 			if (rawTarget is Array targetArray) {
 				if (targetArray.Length == 0)
-					throw new InvalidOperationException("Brain.AutoFleetJumpGate.Target array is empty.");
+					throw new InvalidOperationException("Defender.AutoFleetJumpGate.Target array is empty.");
 
-				foreach (var item in targetArray) {
-					if (item is IDictionary<string, object> entry)
-						results.Add(ToTarget(entry));
-				}
+				results.AddRange(targetArray.OfType<IDictionary<string, object>>().Select(ToTarget));
 			} else if (rawTarget is IDictionary<string, object> target) {
 				results.Add(ToTarget(target));
 			} else {
-				throw new InvalidOperationException("Brain.AutoFleetJumpGate.Target must be an object or an array of objects.");
+				throw new InvalidOperationException("Defender.AutoFleetJumpGate.Target must be an object or an array of objects.");
 			}
 
 			if (results.Count == 0)
-				throw new InvalidOperationException("Brain.AutoFleetJumpGate.Target did not contain any valid entry.");
+				throw new InvalidOperationException("Defender.AutoFleetJumpGate.Target did not contain any valid entry.");
 
 			return results;
 		}

@@ -28,6 +28,41 @@ namespace TBot.Tests {
 		}
 
 		[Fact]
+		public void RefusedTargetIsRememberedForThirtyMinutesPerInstance() {
+			var target = new Coordinate { Galaxy = 1, System = 2, Position = 3, Type = Celestials.Planet };
+			var now = new DateTime(2026, 10, 29, 12, 0, 0, DateTimeKind.Utc);
+
+			RefusedTargetMemory.Remember("a", target, now);
+
+			Assert.True(RefusedTargetMemory.IsRemembered("a", target, now.AddMinutes(29)));
+			Assert.False(RefusedTargetMemory.IsRemembered("b", target, now.AddMinutes(1)));
+			Assert.False(RefusedTargetMemory.IsRemembered("a", target, now.AddMinutes(31)));
+		}
+
+		[Fact]
+		public void RefusalOnlyMatchesTheKnownCodesAndAppliesToTheRightMissions() {
+			Assert.True(RefusedTargetMemory.IsRefusal("error 140035: target invalid"));
+			Assert.False(RefusedTargetMemory.IsRefusal("timeout"));
+			Assert.True(RefusedTargetMemory.AppliesTo(Missions.Attack));
+			Assert.False(RefusedTargetMemory.AppliesTo(Missions.Expedition));
+			Assert.False(RefusedTargetMemory.AppliesTo(Missions.Harvest));
+		}
+
+		[Fact]
+		public void DiscoveryPlannerShuffleKeepsOnlyEligiblePositions() {
+			var available = Enumerable.Range(1, 15).ToList();
+			var blacklisted = new HashSet<int> { 3, 7 };
+
+			var ordered = DiscoverySystemPlanner.SelectAvailablePositions(available, 1, blacklisted, 15);
+			var shuffled = DiscoverySystemPlanner.SelectAvailablePositions(available, 1, blacklisted, 15, new Random(1));
+
+			Assert.Equal(ordered.OrderBy(p => p), shuffled.OrderBy(p => p));
+			Assert.NotEqual(ordered, shuffled);
+			Assert.DoesNotContain(3, shuffled);
+			Assert.DoesNotContain(7, shuffled);
+		}
+
+		[Fact]
 		public void DiscoveryCursorAdvancesWhenAStartingPositionIsSkipped() {
 			var cursor = new DiscoveryCursorState(42, 1);
 

@@ -25,13 +25,14 @@ namespace Tbot.Workers
 			_ogameService = ogameService;
 			_tbotInstance = tbotInstance;
 		}
+		private readonly ServerClock _serverClock = new(TimeSpan.FromHours(1));
+
 		public async Task<DateTime> GetDateTime() {
 			try {
-				DateTime dateTime = await _ogameService.GetServerTime();
-				if (dateTime.Kind == DateTimeKind.Utc)
-					return dateTime.ToLocalTime();
-				else
-					return dateTime;
+				return await _serverClock.Now(async () => {
+					DateTime dateTime = await _ogameService.GetServerTime();
+					return dateTime.Kind == DateTimeKind.Utc ? dateTime.ToLocalTime() : dateTime;
+				});
 			} catch (Exception e) {
 				_tbotInstance.log(LogLevel.Debug, LogSender.Tbot, $"GetDateTime() Exception: {e.Message}");
 				_tbotInstance.log(LogLevel.Warning, LogSender.Tbot, $"Stacktrace: {e.StackTrace}");
@@ -188,6 +189,8 @@ namespace Tbot.Workers
 			List<Celestial> localPlanets = _tbotInstance.UserData.celestials ?? new();
 			try {
 				List<Celestial> ogamedPlanets = await _ogameService.GetCelestials();
+				foreach (var celestial in ogamedPlanets)
+					LogAnonymizer.Register(celestial.Name, "[planet]");
 				if (localPlanets.Count() == 0 || ogamedPlanets.Count() != _tbotInstance.UserData.celestials.Count) {
 					localPlanets = ogamedPlanets.ToList();
 				}

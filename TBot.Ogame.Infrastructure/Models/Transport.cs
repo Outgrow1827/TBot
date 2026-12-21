@@ -10,7 +10,7 @@ using System.Runtime.InteropServices;
 
 namespace TBot.Ogame.Infrastructure.Models {
 	public class TransportSettings {
-		public TransportSettings(bool active = false, Buildables cargoType = Buildables.SmallCargo, long deutToLeave = 0, bool roundResources = true, int roundTo = 1000, bool sendToTheMoonIfPossible = true, Celestial origin = null, long maxSlots = 0, bool checkMoonOrPlanetFirst = false, bool multipleTransports = false, MultipleOrigins multipleOrigins = null, bool stockpileForRoundTrip = false) {
+		public TransportSettings(bool active = false, Buildables cargoType = Buildables.SmallCargo, long deutToLeave = 0, bool roundResources = true, int roundTo = 1000, bool sendToTheMoonIfPossible = true, Celestial origin = null, long maxSlots = 0, bool checkMoonOrPlanetFirst = false, bool multipleTransports = false, MultipleOrigins multipleOrigins = null, bool stockpileForRoundTrip = false, long deutToLeaveOnPlanets = 0) {
             Active = active;
             CargoType = cargoType;
             DeutToLeave = deutToLeave;
@@ -23,10 +23,13 @@ namespace TBot.Ogame.Infrastructure.Models {
             DoMultipleTransportIsNotEnoughShipButSamePosition = multipleTransports;
             MultipleOrigin = multipleOrigins ?? new();
             StockpileForRoundTrip = stockpileForRoundTrip;
+            DeutToLeaveOnPlanets = deutToLeaveOnPlanets;
         }
 		public bool Active { get; set; }
         public Buildables CargoType { get; set; }
         public long DeutToLeave { get; set; }
+        public long DeutToLeaveOnPlanets { get; set; }
+        public long DeutToLeaveFor(Celestial celestial) => celestial.Coordinate.Type == Celestials.Moon ? DeutToLeave : DeutToLeaveOnPlanets;
         public bool RoundResources { get; set; }
         public int RoundTo { get; set; }
         public bool SendToTheMoonIfPossible { get; set; }

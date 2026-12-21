@@ -9,6 +9,12 @@ using Serilog.Formatting;
 
 namespace TBot.Common.Logging.TextFormatters {
 	public class SerilogCSVTextFormatter : ITextFormatter {
+		private readonly Func<string, string> _transform;
+
+		public SerilogCSVTextFormatter(Func<string, string> transform = null) {
+			_transform = transform;
+		}
+
 		public void Format(LogEvent logEvent, TextWriter output) {
 			string message;
 			// TYPE;Sender;DateTime;Message
@@ -18,6 +24,8 @@ namespace TBot.Common.Logging.TextFormatters {
 			} else {
 				message = $"{logEvent.MessageTemplate.ToString()}";
 			}
+			if (_transform != null)
+				message = _transform(message);
 			output.Write("{0},{1},{2},{3}{4}",
 				EscapeForCSV(logEvent.Level.ToString()),
 				EscapeForCSV(logEvent.Properties["LogSender"].ToString()),

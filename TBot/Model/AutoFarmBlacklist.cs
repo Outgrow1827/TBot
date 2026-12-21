@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -88,6 +88,16 @@ namespace TBot.Model {
 			LoadFromFile();
 		}
 
+		// One instance per file: AutoFarm and the Telegram commands both change the list, and separate copies would overwrite each other on save.
+		private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, AutoFarmBlacklist> _shared = new();
+		public static AutoFarmBlacklist Shared(string filePath) => _shared.GetOrAdd(filePath, path => new AutoFarmBlacklist(path));
+
+		public List<BlacklistedTarget> GetAllBlacklistedTargets() {
+			lock (_lock) {
+				CleanupExpiredTargets();
+				return new List<BlacklistedTarget>(_blacklistedTargets);
+			}
+		}
 		public void AddTarget(Coordinate coordinate, BlacklistReason reason, int hoursUntilReset) {
 			lock (_lock) {
 				_blacklistedTargets.RemoveAll(t => t.Coordinate.Galaxy == coordinate.Galaxy
@@ -224,7 +234,8 @@ namespace TBot.Model {
 						CleanupExpiredTargets();
 					}
 				}
-			} catch (Exception) {
+			} catch (Exception e) {
+				Serilog.Log.Warning($"Blacklist {_filePath} could not be loaded, starting empty: {e.Message}");
 				lock (_lock) {
 					_blacklistedTargets = new List<BlacklistedTarget>();
 					_blacklistedPlayers = new List<BlacklistedPlayer>();

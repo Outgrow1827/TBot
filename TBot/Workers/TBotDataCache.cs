@@ -79,6 +79,21 @@ namespace Tbot.Workers {
 						updated_at TEXT NOT NULL
 					);
 
+					CREATE TABLE IF NOT EXISTS autodiscovery_position (
+						galaxy INTEGER NOT NULL,
+						system INTEGER NOT NULL,
+						position INTEGER NOT NULL,
+						available_again_utc TEXT NOT NULL,
+						PRIMARY KEY (galaxy, system, position)
+					);
+
+					CREATE TABLE IF NOT EXISTS autodiscovery_system (
+						galaxy INTEGER NOT NULL,
+						system INTEGER NOT NULL,
+						next_eligible_utc TEXT NOT NULL,
+						PRIMARY KEY (galaxy, system)
+					);
+
 					CREATE TABLE IF NOT EXISTS harvest_full_scan_state (
 						id INTEGER PRIMARY KEY CHECK (id = 1),
 						last_full_scan_at TEXT NOT NULL
@@ -120,6 +135,71 @@ namespace Tbot.Workers {
 			if (result == null) return null;
 			var scannedAt = DateTime.Parse((string) result, null, System.Globalization.DateTimeStyles.RoundtripKind);
 			return DateTime.UtcNow - scannedAt;
+		}
+
+		// --- AutoDiscovery positions: when each position can be searched again, so a system that is cooling down is not read again ---
+
+		// A system the game lists no discoverable position for is looked at again after this long.
+		private static readonly TimeSpan EmptySystemRecheck = TimeSpan.FromDays(1);
+
+		/// <summary>Stores what the game said about every position of a system; a position that can be sent now is eligible at once.</summary>
+		public void RecordDiscoveryPositions(int galaxy, int system, IEnumerable<(int Position, long CooldownSeconds)> positions, DateTime nowUtc) {
+			var list = positions?.ToList() ?? new List<(int, long)>();
+			using var tx = _db.BeginTransaction();
+			foreach (var (position, cooldownSeconds) in list) {
+				using var cmd = _db.CreateCommand();
+				cmd.Transaction = tx;
+				cmd.CommandText = @"
+					INSERT INTO autodiscovery_position (galaxy, system, position, available_again_utc)
+					VALUES ($galaxy, $system, $position, $again)
+					ON CONFLICT(galaxy, system, position) DO UPDATE SET available_again_utc = excluded.available_again_utc;
+				";
+				cmd.Parameters.AddWithValue("$galaxy", galaxy);
+				cmd.Parameters.AddWithValue("$system", system);
+				cmd.Parameters.AddWithValue("$position", position);
+				cmd.Parameters.AddWithValue("$again", nowUtc.AddSeconds(Math.Max(0, cooldownSeconds)).ToString("O"));
+				cmd.ExecuteNonQuery();
+			}
+			DateTime nextEligible = list.Count == 0 ? nowUtc + EmptySystemRecheck : nowUtc.AddSeconds(Math.Max(0, list.Min(p => p.CooldownSeconds)));
+			using (var cmd = _db.CreateCommand()) {
+				cmd.Transaction = tx;
+				cmd.CommandText = @"
+					INSERT INTO autodiscovery_system (galaxy, system, next_eligible_utc)
+					VALUES ($galaxy, $system, $next)
+					ON CONFLICT(galaxy, system) DO UPDATE SET next_eligible_utc = excluded.next_eligible_utc;
+				";
+				cmd.Parameters.AddWithValue("$galaxy", galaxy);
+				cmd.Parameters.AddWithValue("$system", system);
+				cmd.Parameters.AddWithValue("$next", nextEligible.ToString("O"));
+				cmd.ExecuteNonQuery();
+			}
+			tx.Commit();
+		}
+
+		/// <summary>When some position of the system can be searched again, or null if the system was never read.</summary>
+		public DateTime? GetSystemNextEligibleUtc(int galaxy, int system) {
+			using var cmd = _db.CreateCommand();
+			cmd.CommandText = "SELECT next_eligible_utc FROM autodiscovery_system WHERE galaxy = $galaxy AND system = $system";
+			cmd.Parameters.AddWithValue("$galaxy", galaxy);
+			cmd.Parameters.AddWithValue("$system", system);
+			var result = cmd.ExecuteScalar();
+			if (result == null) return null;
+			return DateTime.Parse((string) result, null, System.Globalization.DateTimeStyles.RoundtripKind);
+		}
+
+		/// <summary>Marks a position as just searched, so it stays out until its cooldown (the game's, read on the next visit) ends.</summary>
+		public void MarkDiscoverySent(int galaxy, int system, int position, DateTime untilUtc) {
+			using var cmd = _db.CreateCommand();
+			cmd.CommandText = @"
+				INSERT INTO autodiscovery_position (galaxy, system, position, available_again_utc)
+				VALUES ($galaxy, $system, $position, $again)
+				ON CONFLICT(galaxy, system, position) DO UPDATE SET available_again_utc = excluded.available_again_utc;
+			";
+			cmd.Parameters.AddWithValue("$galaxy", galaxy);
+			cmd.Parameters.AddWithValue("$system", system);
+			cmd.Parameters.AddWithValue("$position", position);
+			cmd.Parameters.AddWithValue("$again", untilUtc.ToString("O"));
+			cmd.ExecuteNonQuery();
 		}
 
 		// --- Debris history (frequency tracking - which positions keep producing debris) ---

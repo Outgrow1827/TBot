@@ -1,17 +1,15 @@
-using TBot.Ogame.Infrastructure.Enums;
+﻿using TBot.Ogame.Infrastructure.Enums;
 using TBot.Ogame.Infrastructure.Models;
 
 namespace TBot.Ogame.Infrastructure {
 	public interface IOgameService {
 		event EventHandler OnError;
-		string PlayerNameForLogs { get; set; }
 		void Initialize(Credentials credentials,
 				Device device,
 				ProxySettings proxySettings,
 				string host = "127.0.0.1",
 				int port = 8080,
 				string captchaKey = "",
-				bool hideAccountNameInLogs = false,
 				string telegramSolverBotToken = "",
 				long telegramSolverChatId = 0,
 				int manualModeTimeout = 30,
@@ -99,6 +97,25 @@ namespace TBot.Ogame.Infrastructure {
 		Task<AllianceClass> GetAllianceClass();
 		bool IsPortAvailable(string host, int port = 8080);
 		Task<bool> IsUnderAttack();
+		/// <summary>True once per click of the in-game mute button; reading clears it.</summary>
+		Task<bool> ConsumeAlarmSilence();
+		/// <summary>True while the user has taken over the game through the ogamed manual mode.</summary>
+		Task<bool> IsManualMode();
+		/// <summary>Stops every login path of ogamed until the given moment; null clears the pause.</summary>
+		Task SetLoginPause(DateTime? untilUtc);
+		/// <summary>Anomaly (Orion) panel: active missions, scanned anomalies and the three actions (scan, activate, collect).</summary>
+		Task<List<OrionMission>> GetOrionMissions();
+		Task<List<OrionScanResult>> GetOrionScanResults();
+		Task<OrionActionResult> OrionPerformScan(int anomalyQuantity, int range, int planetId = 0);
+		Task SetOrionPlanet(int planetId);
+		Task<OrionActionResult> OrionActivateMission(long anomalyMissionId);
+		Task<OrionActionResult> OrionCollectRewards(long spaceObjectId);
+		Task<OrionLithium> GetOrionLithium();
+	Task<bool> OrionStartLithiumConversion(string resource, int workload, string token);
+	Task<bool> OrionStopLithiumConversion(string spaceObjectId, string token);
+		Task<OrionScannerInfo> GetOrionScannerInfo();
+		Task<List<OrionTechnology>> GetOrionTechnologies(int planetId);
+		Task<OrionActionResult> OrionUpgradeTechnology(int planetId, int technologyId);
 		Task<bool> IsVacationMode();
 		Task<JumpGateResult> JumpGate(Celestial origin, Celestial destination, Ships ships);
 		Task<bool> SendDiscovery(Celestial origin, Coordinate coords);
@@ -112,6 +129,7 @@ namespace TBot.Ogame.Infrastructure {
 		Task SetUserAgent(string userAgent);
 		Task SolveCaptcha(string challengeID, int answer);
 		        Task<bool> AbandonCelestial(Celestial celestial);
+                Task<List<DiscoveryPosition>> GetDiscoveryPositions(Celestial celestial, Coordinate coordinate);
                 Task<List<Coordinate>> GetPositionsAvailableForDiscoveryFleet(Celestial celestial, Coordinate coordinate);
         Task<int> GetAvailableDiscoveries(Celestial celestial);
 	}

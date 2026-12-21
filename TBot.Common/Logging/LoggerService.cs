@@ -32,12 +32,8 @@ namespace TBot.Common.Logging {
 		public static string LogPath = "";
 		public static readonly LoggingLevelSwitch TelegramLevelSwitch = new LoggingLevelSwitch(LogEventLevel.Verbose);
 		public static bool TelegramAdded = false;
-		// Mirrors LogPrivacy.HideAccountInfo (TBot.Common can't reference it); date-only timestamps once set, and it can only be turned on.
-		private static bool _hideTimestampPrecision;
-		public static bool HideTimestampPrecision {
-			get => _hideTimestampPrecision;
-			set => _hideTimestampPrecision |= value;
-		}
+		// General.AnonymizeLogs (default true): feeds the debug\ copy of the log; the main log is never touched.
+		public static volatile bool AnonymizeLogs = true;
 	}
 
 	public class LoggerService<T> : ILoggerService<T> {
@@ -90,15 +86,16 @@ namespace TBot.Common.Logging {
 			}
 		}
 
+		// Sits next to the log folder, so it can be posted without opening the real logs.
+		private static string DebugLogFolder() {
+			var logDir = LoggerServiceSharedState.LogPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+			return Path.Combine(Path.GetDirectoryName(logDir) ?? ".", "debug");
+		}
+
 		private LoggerConfiguration GetDefaultConfiguration() {
-			// Full precision by default; date-only when HideTimestampPrecision is set, so shared
-			// logs/screenshots don't reveal exact activity times (hour/minute/second).
-			string timestampToken = LoggerServiceSharedState.HideTimestampPrecision ? "{Timestamp:yyyy-MM-dd}" : "{Timestamp:HH:mm:ss.fff zzz}";
+			string timestampToken = "{Timestamp:HH:mm:ss.fff zzz}";
 			string outTemplate = $"[{timestampToken} {{ThreadId}} {{Level:u3}} {{LogSender}}] {{Message:lj}}{{NewLine}}{{Exception}}";
-			// Upstream Serilog file format; only HideTimestampPrecision drops it to date-only.
-			string fileTemplate = LoggerServiceSharedState.HideTimestampPrecision
-				? "{Timestamp:yyyy-MM-dd} [{Level:u3}] {Message:lj}{NewLine}{Exception}"
-				: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {Message:lj}{NewLine}{Exception}";
+			string fileTemplate = "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {Message:lj}{NewLine}{Exception}";
 			long maxFileSize = 1 * 1024 * 1024 * 10;
 
 			var logConfig = new LoggerConfiguration()
@@ -129,6 +126,29 @@ namespace TBot.Common.Logging {
 					rollOnFileSizeLimit: true,
 					fileSizeLimitBytes: maxFileSize,
 					rollingInterval: RollingInterval.Day)
+				// Warning/Error copy with account data masked, safe to post when asking for help; Serilog keeps 7 daily files.
+				.WriteTo.Logger(c => c
+					.Filter.ByIncludingOnly(e => LoggerServiceSharedState.AnonymizeLogs && e.Level >= LogEventLevel.Warning)
+					.WriteTo.File(
+						path: Path.Combine(DebugLogFolder(), "debug.log"),
+						formatter: new AnonymizedLogTextFormatter(),
+						buffered: false,
+						shared: true,
+						flushToDiskInterval: TimeSpan.FromSeconds(1),
+						rollOnFileSizeLimit: true,
+						fileSizeLimitBytes: maxFileSize,
+						retainedFileCountLimit: 7,
+						rollingInterval: RollingInterval.Day)
+					.WriteTo.File(
+						path: Path.Combine(DebugLogFolder(), "debug.csv"),
+						buffered: false,
+						hooks: new SerilogCSVHeaderHooks(),
+						formatter: new SerilogCSVTextFormatter(LogAnonymizer.Anonymize),
+						flushToDiskInterval: TimeSpan.FromSeconds(1),
+						rollOnFileSizeLimit: true,
+						fileSizeLimitBytes: maxFileSize,
+						retainedFileCountLimit: 7,
+						rollingInterval: RollingInterval.Day))
 				.WriteTo.SignalRTBotSink<WebHub, IWebHub>(
 					LogEventLevel.Verbose,
 					_serviceProvider,

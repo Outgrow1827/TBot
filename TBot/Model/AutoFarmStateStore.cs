@@ -143,14 +143,19 @@ ON CONFLICT(galaxy, system) DO UPDATE SET
 				using var command = connection.CreateCommand();
 				command.CommandText = @"
 INSERT INTO targets (
-  galaxy, system, position, celestial_type, name, state, report_json, consumed_report_id, updated_at_utc)
-VALUES ($galaxy, $system, $position, $celestial_type, $name, $state, $report_json, $consumed_report_id, $updated_at_utc)
+  galaxy, system, position, celestial_type, name, state, report_json, consumed_report_id, updated_at_utc,
+  last_probe_sent_at, probe_retry_count, respy_before_attack)
+VALUES ($galaxy, $system, $position, $celestial_type, $name, $state, $report_json, $consumed_report_id, $updated_at_utc,
+  $last_probe_sent_at, $probe_retry_count, $respy_before_attack)
 ON CONFLICT(galaxy, system, position, celestial_type) DO UPDATE SET
   name = excluded.name,
   state = excluded.state,
   report_json = excluded.report_json,
   consumed_report_id = excluded.consumed_report_id,
-  updated_at_utc = excluded.updated_at_utc;";
+  updated_at_utc = excluded.updated_at_utc,
+  last_probe_sent_at = excluded.last_probe_sent_at,
+  probe_retry_count = excluded.probe_retry_count,
+  respy_before_attack = excluded.respy_before_attack;";
 				command.Parameters.AddWithValue("$galaxy", coordinate.Galaxy);
 				command.Parameters.AddWithValue("$system", coordinate.System);
 				command.Parameters.AddWithValue("$position", coordinate.Position);
@@ -164,10 +169,20 @@ ON CONFLICT(galaxy, system, position, celestial_type) DO UPDATE SET
 					? target.ConsumedReportId.Value
 					: DBNull.Value);
 				command.Parameters.AddWithValue("$updated_at_utc", FormatUtc(updatedAtUtc));
+				AddProbeParameters(command, target);
 				command.ExecuteNonQuery();
 			} catch {
 				// Persistence must never stop AutoFarm.
 			}
+		}
+
+		// Round-trip text keeps the Kind of the server time, so comparing it with the current server time after a restart is exact.
+		private static void AddProbeParameters(SqliteCommand command, FarmTarget target) {
+			command.Parameters.AddWithValue("$last_probe_sent_at", target.LastProbeSentAt.HasValue
+				? target.LastProbeSentAt.Value.ToString("O", System.Globalization.CultureInfo.InvariantCulture)
+				: DBNull.Value);
+			command.Parameters.AddWithValue("$probe_retry_count", target.ProbeRetryCount);
+			command.Parameters.AddWithValue("$respy_before_attack", target.RespyBeforeAttack ? 1 : 0);
 		}
 
 		public List<FarmTarget> LoadTargets() {
@@ -179,7 +194,8 @@ ON CONFLICT(galaxy, system, position, celestial_type) DO UPDATE SET
 				using var connection = OpenConnection();
 				using var command = connection.CreateCommand();
 				command.CommandText = @"
-SELECT galaxy, system, position, celestial_type, name, state, report_json, consumed_report_id
+SELECT galaxy, system, position, celestial_type, name, state, report_json, consumed_report_id,
+  last_probe_sent_at, probe_retry_count, respy_before_attack
 FROM targets;";
 
 				using var reader = command.ExecuteReader();
@@ -197,7 +213,10 @@ FROM targets;";
 						? null
 						: JsonConvert.DeserializeObject<EspionageReport>(reader.GetString(6));
 					targets.Add(new FarmTarget(celestial, (FarmState) reader.GetInt32(5), report) {
-						ConsumedReportId = reader.IsDBNull(7) ? null : reader.GetInt32(7)
+						ConsumedReportId = reader.IsDBNull(7) ? null : reader.GetInt32(7),
+						LastProbeSentAt = reader.IsDBNull(8) ? null : System.DateTime.Parse(reader.GetString(8), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind),
+						ProbeRetryCount = reader.IsDBNull(9) ? 0 : reader.GetInt32(9),
+						RespyBeforeAttack = !reader.IsDBNull(10) && reader.GetInt32(10) != 0
 					});
 				}
 			} catch {
@@ -217,6 +236,30 @@ FROM targets;";
 				command.CommandText = "SELECT EXISTS(SELECT 1 FROM consumed_reports WHERE report_id = $report_id);";
 				command.Parameters.AddWithValue("$report_id", reportId);
 				return Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
+			} catch {
+				return false;
+			}
+		}
+
+		/// <summary>A report that could not be deleted is remembered as handled, so it is never processed as a new one.</summary>
+		public bool RecordUndeletableReport(EspionageReport report) {
+			if (!_enabled || report?.Coordinate == null || report.ID <= 0)
+				return false;
+
+			try {
+				using var connection = OpenConnection();
+				using var command = connection.CreateCommand();
+				command.CommandText = @"
+INSERT OR IGNORE INTO consumed_reports (report_id, galaxy, system, position, celestial_type, consumed_at_utc)
+VALUES ($report_id, $galaxy, $system, $position, $celestial_type, $consumed_at_utc);";
+				command.Parameters.AddWithValue("$report_id", report.ID);
+				command.Parameters.AddWithValue("$galaxy", report.Coordinate.Galaxy);
+				command.Parameters.AddWithValue("$system", report.Coordinate.System);
+				command.Parameters.AddWithValue("$position", report.Coordinate.Position);
+				command.Parameters.AddWithValue("$celestial_type", (int) report.Coordinate.Type);
+				command.Parameters.AddWithValue("$consumed_at_utc", FormatUtc(DateTime.UtcNow));
+				command.ExecuteNonQuery();
+				return true;
 			} catch {
 				return false;
 			}
@@ -421,8 +464,10 @@ ON CONFLICT(id) DO UPDATE SET
 					var coordinate = target.Celestial.Coordinate;
 					insert.CommandText = @"
 INSERT INTO targets (
-  galaxy, system, position, celestial_type, name, state, report_json, consumed_report_id, updated_at_utc)
-VALUES ($galaxy, $system, $position, $celestial_type, $name, $state, $report_json, $consumed_report_id, $updated_at_utc);";
+  galaxy, system, position, celestial_type, name, state, report_json, consumed_report_id, updated_at_utc,
+  last_probe_sent_at, probe_retry_count, respy_before_attack)
+VALUES ($galaxy, $system, $position, $celestial_type, $name, $state, $report_json, $consumed_report_id, $updated_at_utc,
+  $last_probe_sent_at, $probe_retry_count, $respy_before_attack);";
 					insert.Parameters.AddWithValue("$galaxy", coordinate.Galaxy);
 					insert.Parameters.AddWithValue("$system", coordinate.System);
 					insert.Parameters.AddWithValue("$position", coordinate.Position);
@@ -436,6 +481,7 @@ VALUES ($galaxy, $system, $position, $celestial_type, $name, $state, $report_jso
 						? target.ConsumedReportId.Value
 						: DBNull.Value);
 					insert.Parameters.AddWithValue("$updated_at_utc", FormatUtc(updatedAtUtc));
+					AddProbeParameters(insert, target);
 					insert.ExecuteNonQuery();
 				}
 
@@ -511,6 +557,21 @@ CREATE TABLE IF NOT EXISTS scan_cursor (
 					migration.ExecuteNonQuery();
 				} catch (SqliteException ex) when (ex.Message.Contains("duplicate column", StringComparison.OrdinalIgnoreCase)) {
 					// Existing AutoFarm databases already have the new column.
+				}
+
+				// Without these, a restart forgets when the probes were sent and a target waiting for its report is never retried.
+				foreach (var column in new[] {
+					"last_probe_sent_at TEXT NULL",
+					"probe_retry_count INTEGER NOT NULL DEFAULT 0",
+					"respy_before_attack INTEGER NOT NULL DEFAULT 0"
+				}) {
+					try {
+						using var migration = connection.CreateCommand();
+						migration.CommandText = $"ALTER TABLE targets ADD COLUMN {column};";
+						migration.ExecuteNonQuery();
+					} catch (SqliteException ex) when (ex.Message.Contains("duplicate column", StringComparison.OrdinalIgnoreCase)) {
+						// Existing AutoFarm databases already have this column.
+					}
 				}
 
 				try {

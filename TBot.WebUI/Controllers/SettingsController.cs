@@ -7,6 +7,7 @@ using System.Dynamic;
 using Tbot.Common.Settings;
 using Newtonsoft.Json.Linq;
 using System.Text;
+using TBot.WebUI.Services;
 
 namespace TBot.WebUI.Controllers {
 	public class SettingsController : Controller {
@@ -43,17 +44,29 @@ namespace TBot.WebUI.Controllers {
 
 		[HttpGet]
 		public async Task<IActionResult> GetFileContent(string fileName) {
+			if (!SettingsGuard.IsAllowedFile(fileName, await GetFileNames()))
+				return BadRequest("File is not one of the configured settings files.");
 
 			string fileContents = await SettingsService.GetSettingsFileContents(Path.Combine(GetCurrentDirectory(), fileName));
-			return Json(new { data = fileContents });
+			var json = JToken.Parse(fileContents);
+			SettingsGuard.MaskSecrets(json);
+			return Json(new { data = json.ToString(Formatting.Indented) });
 		}
 
 		[HttpPost]
 		public async Task<IActionResult> SaveFileContent(string fileName, string content) {
+			// The page's own jQuery call always sends this header; a form posted from another site cannot.
+			if (Request.Headers["X-Requested-With"] != "XMLHttpRequest")
+				return BadRequest("Settings can only be saved from the Settings page.");
+			if (!SettingsGuard.IsAllowedFile(fileName, await GetFileNames()))
+				return BadRequest("File is not one of the configured settings files.");
 			try {
 				//Validate Json, if incorrect, exception is thrown and message will be sent to the user.
-				string jsonFormatted = JValue.Parse(content).ToString(Formatting.Indented);
-				await SettingsService.WriteSettings(Path.Combine(GetCurrentDirectory(), fileName), jsonFormatted);
+				var edited = JToken.Parse(content);
+				var path = Path.Combine(GetCurrentDirectory(), fileName);
+				SettingsGuard.RestoreSecrets(edited, JToken.Parse(await SettingsService.GetSettingsFileContents(path)));
+				string jsonFormatted = edited.ToString(Formatting.Indented);
+				await SettingsService.WriteSettings(path, jsonFormatted);
 				return Json(new { success = true });
 			} catch (Exception ex) {
 				return Json(new { success = false, error = ex.Message });

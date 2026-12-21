@@ -67,7 +67,7 @@ namespace Tbot.Workers.Brain {
 					DoLog(LogLevel.Warning, "Brain.AutoDefence.MaxConstructionTime is deprecated; rename it to Brain.AutoDefence.MaxConstructionMinutes.");
 					maxConstructionMinutes = (int) _tbotInstance.InstanceSettings.Brain.AutoDefence.MaxConstructionTime;
 				} else {
-					maxConstructionMinutes = 60;
+					maxConstructionMinutes = 120;
 				}
 				foreach (Celestial celestial in (bool) _tbotInstance.InstanceSettings.Brain.AutoDefence.RandomOrder ? _tbotInstance.UserData.celestials.Shuffle().ToList() : _tbotInstance.UserData.celestials) {
 					if (celestialsToExclude.Has(celestial)) {
@@ -133,9 +133,10 @@ namespace Tbot.Workers.Brain {
 						continue;
 					} else {
 						Resources defenceCost = defencesToBuild.GetDefenceCost();
-						if (!tempCelestial.Resources.IsEnoughFor(defenceCost)) {
+						var spendable = new Resources(tempCelestial.Resources.Metal, tempCelestial.Resources.Crystal, Math.Max(0, tempCelestial.Resources.Deuterium - LeaveDeutPolicy.ForBuilders(_tbotInstance.InstanceSettings.Brain, tempCelestial.Coordinate.Type == Celestials.Moon)));
+						if (!spendable.IsEnoughFor(defenceCost)) {
 							DoLog(LogLevel.Information, $"{tempCelestial.ToString()}: Not enough resources to build all defences. Will build only what is possible.");
-							defencesToBuild = _calculationService.CalcmaxDefencesBuildable(defencesToBuild, tempCelestial.Resources);
+							defencesToBuild = _calculationService.CalcmaxDefencesBuildable(defencesToBuild, spendable);
 						}
 						if (defencesToBuild.IsEmpty()) {
 							DoLog(LogLevel.Information, $"{tempCelestial.ToString()}: Not enough resources to build any defence.");

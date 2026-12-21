@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -130,7 +130,7 @@ namespace Tbot.Services {
 
 		public async Task AddTbotInstance(TBotMain instance, ITBotOgamedBridge tbotOgamedBridge) {
 			_logger.WriteLog(LogLevel.Information, LogSender.Telegram, "Adding instance.....");
-			_logger.WriteLog(LogLevel.Information, LogSender.Telegram, LogPrivacy.HideAccountInfo ? "[Player Name@Server Name]" : $"[{instance.userData.userInfo.PlayerName}@{instance.userData.serverData.Name}]");
+			_logger.WriteLog(LogLevel.Information, LogSender.Telegram, $"[{instance.userData.userInfo.PlayerName}@{instance.userData.serverData.Name}]");
 
 			await instanceSem.WaitAsync(ct);
 			try {
@@ -158,19 +158,129 @@ namespace Tbot.Services {
 
 		public async Task RemoveTBotInstance(TBotMain instance) {
 			_logger.WriteLog(LogLevel.Information, LogSender.Telegram, "Removing instance.....");
-			_logger.WriteLog(LogLevel.Information, LogSender.Telegram, LogPrivacy.HideAccountInfo ? "[Player Name@Server Name]" : $"[{instance.userData.userInfo.PlayerName}@{instance.userData.serverData.Name}]");
+			_logger.WriteLog(LogLevel.Information, LogSender.Telegram, $"[{instance.userData.userInfo.PlayerName}@{instance.userData.serverData.Name}]");
 
 			await instanceSem.WaitAsync(ct);
 			try {
 				var instanceToRemove = instances.FirstOrDefault(i => i.Instance.InstanceAlias == instance.InstanceAlias);
 				if (instanceToRemove == null || !instances.Remove(instanceToRemove)) {
-					_logger.WriteLog(LogLevel.Information, LogSender.Telegram, LogPrivacy.HideAccountInfo ? "Error removing [Player Name@Server Name]" : $"Error removing [{instance.userData.userInfo.PlayerName}@{instance.userData.serverData.Name}]");
+					_logger.WriteLog(LogLevel.Information, LogSender.Telegram, $"Error removing [{instance.userData.userInfo.PlayerName}@{instance.userData.serverData.Name}]");
 				}
 			} finally {
 				instanceSem.Release();
 			}
 		}
 
+		// Built from the real loot of resolved combat reports (see AutoFarmWorker.LogResolvedCombatReports).
+		private static string DescribeFarmStats(TBotMain instance) {
+			var store = TBot.Model.AutoFarmSuccessfulTargets.Shared($"autofarm_successful_{instance.InstanceAlias}.json");
+			var all = store.GetAllTargets();
+			if (all.Count == 0)
+				return "No target has brought loot yet.";
+			var total = new Resources();
+			foreach (var target in all) {
+				total.Metal += target.TotalLootCollected.Metal;
+				total.Crystal += target.TotalLootCollected.Crystal;
+				total.Deuterium += target.TotalLootCollected.Deuterium;
+			}
+			var lines = new List<string> {
+				$"AutoFarm results of {instance.InstanceAlias}:",
+				$"Targets that brought loot: {all.Count:N0}, raids: {all.Sum(x => x.TimesAttacked):N0}",
+				$"Total loot: {total.Metal:N0} metal, {total.Crystal:N0} crystal, {total.Deuterium:N0} deuterium",
+				"Best targets:"
+			};
+			lines.AddRange(store.GetTopTargets(5).Select(x => $"  {x.Coordinate}: {x.TotalLootCollected.Metal + x.TotalLootCollected.Crystal + x.TotalLootCollected.Deuterium:N0} in {x.TimesAttacked} raid(s), last {x.LastAttacked.ToLocalTime():yyyy-MM-dd HH:mm}"));
+			return string.Join("\n", lines);
+		}
+		private static string BlacklistFileName(TBotMain instance) => $"autofarm_blacklist_{instance.InstanceAlias}.json";
+
+		// The AutoFarm keeps each blacklist in two places (the JSON file and the target cache database); both are read and cleared here.
+		private static async Task<string> DescribeBlacklist(TBotMain instance) {
+			var file = TBot.Model.AutoFarmBlacklist.Shared(BlacklistFileName(instance));
+			var players = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+			foreach (var p in file.GetAllBlacklistedPlayers())
+				players[p.PlayerName] = $"until {p.ExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm} ({p.Reason})";
+			int cacheCoordinates;
+			var cache = await FarmTargetCache.Load(instance.InstanceSettingsPath, instance.InstanceAlias);
+			try {
+				foreach (var (name, until) in cache.GetAllBlacklistedPlayers())
+					if (!players.ContainsKey(name))
+						players[name] = $"until {until.ToLocalTime():yyyy-MM-dd HH:mm} (poor farm)";
+				cacheCoordinates = cache.GetAllBlacklistedCoordinates().Count;
+			} finally {
+				cache.Dispose();
+			}
+			var targets = file.GetAllBlacklistedTargets().OrderBy(x => x.ExpiresAt).ToList();
+
+			const int maxLines = 30;
+			var lines = new List<string> { $"AutoFarm blacklist of {instance.InstanceAlias}:", $"Players ({players.Count}):" };
+			lines.AddRange(players.Take(maxLines).Select(x => $"  {x.Key} {x.Value}"));
+			if (players.Count > maxLines)
+				lines.Add($"  ... and {players.Count - maxLines} more");
+			lines.Add($"Coordinates ({targets.Count} in the file, {cacheCoordinates} in the cache):");
+			lines.AddRange(targets.Take(maxLines).Select(x => $"  {x.Coordinate.Galaxy}:{x.Coordinate.System}:{x.Coordinate.Position} until {x.ExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm} ({x.Reason})"));
+			if (targets.Count > maxLines)
+				lines.Add($"  ... and {targets.Count - maxLines} more");
+			return string.Join("\n", lines);
+		}
+
+		private static async Task<string> RemoveFromBlacklists(TBotMain instance, string target) {
+			var file = TBot.Model.AutoFarmBlacklist.Shared(BlacklistFileName(instance));
+			var cache = await FarmTargetCache.Load(instance.InstanceSettingsPath, instance.InstanceAlias);
+			try {
+				var match = System.Text.RegularExpressions.Regex.Match(target, @"^(\d+):(\d+):(\d+)$");
+				if (match.Success) {
+					int galaxy = int.Parse(match.Groups[1].Value), system = int.Parse(match.Groups[2].Value), position = int.Parse(match.Groups[3].Value);
+					var planet = new Coordinate(galaxy, system, position, Celestials.Planet);
+					var moon = new Coordinate(galaxy, system, position, Celestials.Moon);
+					bool found = file.IsBlacklisted(planet) || cache.IsBlacklisted(planet, out _) || cache.IsBlacklisted(moon, out _);
+					file.RemoveTarget(planet);
+					cache.RemoveFromBlacklist(planet);
+					cache.RemoveFromBlacklist(moon);
+					return found ? $"{target} removed from the AutoFarm blacklist (planet and moon)." : $"{target} was not blacklisted.";
+				}
+
+				bool playerFound = file.GetBlacklistedPlayer(target) != null || cache.IsPlayerBlacklisted(target, out _);
+				file.RemovePlayer(target);
+				cache.RemoveFromPlayerBlacklist(target);
+				if (!playerFound)
+					return $"{target} was not blacklisted.";
+				var playersDb = await Tbot.Workers.PlayersDatabase.Load(instance.InstanceSettingsPath, instance.InstanceAlias);
+				return playersDb.IsBlacklisted(0, target)
+					? $"{target} removed from the AutoFarm blacklist. Note: this player retaliated after being farmed (Anti-Bashing) and stays blocked."
+					: $"{target} removed from the AutoFarm blacklist.";
+			} finally {
+				cache.Dispose();
+			}
+		}
+		private static string BuildStateMessage(TBotMain instance) {
+			var data = instance.UserData;
+			var lines = new List<string> { $"State of {instance.InstanceAlias}:" };
+			lines.Add($"Sleeping: {(data.isSleeping ? "yes" : "no")}");
+			lines.Add(data.slots != null ? $"Slots: {data.slots.InUse}/{data.slots.Total} used, {data.slots.Free} free" : "Slots: not read yet");
+			lines.Add($"Fleets in flight: {data.fleets?.Count ?? 0}");
+			lines.Add(data.serverData != null ? $"Debris: ships {data.serverData.DebrisFactor:P0}, defences {data.serverData.DebrisFactorDef:P0} (defences to debris: {(data.serverData.DefToTF ? "yes" : "no")})" : "Debris: server data not read yet");
+			lines.Add($"Incoming attacks: {data.attacks?.Count ?? 0}");
+			lines.Add($"AutoFarm: {((bool) instance.InstanceSettings.AutoFarm.Active ? "on" : "off")}, Defender alarm: {((bool) instance.InstanceSettings.Defender.Alarm.Active ? "on" : "off")}");
+			lines.Add(DescribeLoginPause(TBot.Model.LoginPauseTracker.Load(Tbot.Workers.ResourceStatsStore.GetDatabaseFilePath(instance.InstanceSettingsPath, instance.InstanceAlias))));
+			return string.Join("\n", lines);
+		}
+
+		private static string DescribeLoginPause(TBot.Model.LoginPauseTracker tracker) {
+			if (tracker.IsPaused(DateTime.UtcNow, out var until))
+				return $"Login pause: paused until {until.ToLocalTime():yyyy-MM-dd HH:mm} after {tracker.Failures} failed attempts in a row. Use /loginpause clear to remove it.";
+			return tracker.Failures > 0 ? $"Login pause: not paused, {tracker.Failures} failed attempt(s) in a row." : "Login pause: not paused, no failed attempts.";
+		}
+
+		private static string DescribeLeaveDeut(TBotMain instance) {
+			dynamic brain = instance.InstanceSettings.Brain;
+			return "Deuterium left behind (planets / moons):\n" +
+				$"Transports: {TBot.Model.LeaveDeutPolicy.ForTransport(brain, false):N0} / {TBot.Model.LeaveDeutPolicy.ForTransport(brain, true):N0}\n" +
+				$"Builders (cargo ships, defences): {TBot.Model.LeaveDeutPolicy.ForBuilders(brain, false):N0} / {TBot.Model.LeaveDeutPolicy.ForBuilders(brain, true):N0}\n" +
+				$"Fleetsave: {TBot.Model.LeaveDeutPolicy.ForFleetSave(instance.InstanceSettings, false):N0} / {TBot.Model.LeaveDeutPolicy.ForFleetSave(instance.InstanceSettings, true):N0}\n" +
+				$"Repatriate: {TBot.Model.LeaveDeutPolicy.ForRepatriate(brain, false):N0} / {TBot.Model.LeaveDeutPolicy.ForRepatriate(brain, true):N0}\n" +
+				"Set in Brain.Transports.LeaveDeut (OnPlanets / OnMoons) in the instance settings file.";
+		}
 		public async Task SendMessage(string message, ParseMode parseMode = ParseMode.Html, CancellationToken cancellationToken = default) {
 			try {
 				isTyping = false;
@@ -270,8 +380,15 @@ namespace Tbot.Services {
 				"/sleep - Stop bot for the specified amount of hours. Format: <code>/sleep 4h3m or 3m50s</code>\n" +
 				"/wakeup - Wakeup bot\n" +
 				"/clearcache - Clear FastFarm target cache for current instance\n" +
+				"/state - Short status of the current instance: sleep, slots, fleets, attacks, login pause\n" +
+				"/loginpause - Show the login pause. <code>/loginpause clear</code> removes it\n" +
+				"/silence - Silence the Defender alarm for the attack that is sounding now\n" +
+				"/leavedeut - Show the deuterium left behind on planets and moons (Brain.Transports.LeaveDeut)\n" +
+				"/blacklist - List the AutoFarm blacklist: players and coordinates with expiry\n" +
+				"/unblacklist - Remove a player or a coordinate from the AutoFarm blacklist. Format: <code>/unblacklist PlayerName</code> or <code>/unblacklist 1:2:3</code>\n" +
+				"/farmstats - AutoFarm results: targets that brought loot, raids, total loot and the five best targets\n" +
 				"/cancel - Cancel fleet with specified ID. Format: <code>/cancel 65656</code>\n" +
-				"/cancelmission - Cancel all fleets with specified mission. Format: <code>/cancel Deploy</code> or other mission\n" +
+				"/cancelmission - Cancel all fleets with specified mission. Format: <code>/cancelmission Deploy</code> or other mission\n" +
 				"/getcelestials - Return the list of your celestials\n" +
 				"/attacked - check if you're (still) under attack\n" +
 				"/celestial - Update program current celestial target. Format: <code>/celestial 2:45:8 Moon/Planet</code>\n" +
@@ -297,7 +414,7 @@ namespace Tbot.Services {
 				"/stopautodiscovery - stop autodiscovery\n" +
 				"/startautodiscovery - start autodiscovery\n" +
 				"/fleetjumpgate - run jump gate worker immediately\n" +
-				"/profile - able to load one or multiple profiles. Format: <code>/profile ls/ls-r/reset/laod [profilename] [profilenameX] </code>\n"
+				"/profile - able to load one or multiple profiles. Format: <code>/profile ls/ls-r/reset/load [profilename] [profilenameX] </code>\n"
 			};
 
 			foreach (var part in parts) {
@@ -332,6 +449,13 @@ namespace Tbot.Services {
 				"/sleep",
 				"/wakeup",
 				"/clearcache",
+				"/state",
+				"/loginpause",
+				"/silence",
+				"/leavedeut",
+				"/blacklist",
+				"/unblacklist",
+				"/farmstats",
 				"/build",
 				"/collect",
 				"/collectall",
@@ -377,6 +501,11 @@ namespace Tbot.Services {
 			};
 
 			if (update.Type != UpdateType.Message) {
+
+			} else if (!TelegramChatPolicy.IsAuthorizedChat(Channel, update.Message?.Chat?.Id ?? 0, update.Message?.Chat?.Username)) {
+				// Anyone who finds the bot can message it; only the configured chat may give commands.
+				_logger.WriteLog(LogLevel.Warning, LogSender.Telegram, $"Ignored a message from chat {update.Message?.Chat?.Id}: it is not the configured chat.");
+			} else if (string.IsNullOrEmpty(update.Message.Text)) {
 
 			} else {
 				await SendTyping(ct);
@@ -905,6 +1034,71 @@ namespace Tbot.Services {
 								}
 								bool cleared = await FarmTargetCache.ClearTargetCache(currInstance.InstanceSettingsPath, currInstance.InstanceAlias);
 								await SendMessage(botClient, message.Chat, cleared ? "FastFarm target cache cleared." : "No cache to clear.");
+								return;
+
+							case "/state":
+								if (message.Text.Split(' ').Length != 1) {
+									await SendMessage(botClient, message.Chat, "No argument accepted with this command!");
+									return;
+								}
+								await SendMessage(botClient, message.Chat, BuildStateMessage(currInstance));
+								return;
+
+							case "/loginpause":
+								string[] loginPauseArgs = message.Text.Split(' ');
+								if (loginPauseArgs.Length > 2 || (loginPauseArgs.Length == 2 && loginPauseArgs[1] != "clear")) {
+									await SendMessage(botClient, message.Chat, "Format: /loginpause or /loginpause clear");
+									return;
+								}
+								var loginPauseTracker = TBot.Model.LoginPauseTracker.Load(Tbot.Workers.ResourceStatsStore.GetDatabaseFilePath(currInstance.InstanceSettingsPath, currInstance.InstanceAlias));
+								if (loginPauseArgs.Length == 2) {
+									loginPauseTracker.RecordSuccess();
+									await SendMessage(botClient, message.Chat, "Login pause cleared. The next login attempt runs normally.");
+									return;
+								}
+								await SendMessage(botClient, message.Chat, DescribeLoginPause(loginPauseTracker));
+								return;
+
+							case "/silence":
+								if (message.Text.Split(' ').Length != 1) {
+									await SendMessage(botClient, message.Chat, "No argument accepted with this command!");
+									return;
+								}
+								TBot.Model.TelegramAlarmSilence.Request(currInstance.InstanceAlias);
+								await SendMessage(botClient, message.Chat, "Alarm silence requested. It only applies while the Defender alarm is sounding.");
+								return;
+
+							case "/leavedeut":
+								if (message.Text.Split(' ').Length != 1) {
+									await SendMessage(botClient, message.Chat, "No argument accepted with this command!");
+									return;
+								}
+								await SendMessage(botClient, message.Chat, DescribeLeaveDeut(currInstance));
+								return;
+
+							case "/blacklist":
+								if (message.Text.Split(' ').Length != 1) {
+									await SendMessage(botClient, message.Chat, "No argument accepted with this command!");
+									return;
+								}
+								await SendMessage(botClient, message.Chat, await DescribeBlacklist(currInstance));
+								return;
+
+							case "/unblacklist":
+								string unblacklistTarget = message.Text.Length > "/unblacklist".Length ? message.Text.Substring("/unblacklist".Length).Trim() : "";
+								if (unblacklistTarget == "") {
+									await SendMessage(botClient, message.Chat, "Format: /unblacklist PlayerName or /unblacklist 1:2:3");
+									return;
+								}
+								await SendMessage(botClient, message.Chat, await RemoveFromBlacklists(currInstance, unblacklistTarget));
+								return;
+
+							case "/farmstats":
+								if (message.Text.Split(' ').Length != 1) {
+									await SendMessage(botClient, message.Chat, "No argument accepted with this command!");
+									return;
+								}
+								await SendMessage(botClient, message.Chat, DescribeFarmStats(currInstance));
 								return;
 
 

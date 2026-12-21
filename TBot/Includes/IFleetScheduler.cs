@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -13,7 +13,8 @@ namespace Tbot.Includes {
 		void SetTBotInstance(ITBotMain tbotInstance);
 		void SetTBotOgameBridge(ITBotOgamedBridge tbotOgameBridge);
 		Task SpyCrash(Celestial fromCelestial, Coordinate target = null);
-		Task AutoFleetSave(Celestial celestial, bool isSleepTimeFleetSave = false, long minDuration = 0, bool WaitFleetsReturn = false, Missions TelegramMission = Missions.None, bool fromTelegram = false, bool saveall = false);
+		Task ReconcilePendingRecalls();
+		Task AutoFleetSave(Celestial celestial, bool isSleepTimeFleetSave = false, long minDuration = 0, bool WaitFleetsReturn = false, Missions TelegramMission = Missions.None, bool fromTelegram = false, bool saveall = false, bool ignoreDeutReserve = false);
 		Task<int> SendFleet(Celestial origin, Ships ships, Coordinate destination, Missions mission, decimal speed, Resources payload = null, CharacterClass playerClass = CharacterClass.NoClass, bool force = false, bool allowSpeedReduction = false, long deutToLeave = 0);
 		Task CancelFleet(Fleet fleet);
 		Task<List<Fleet>> UpdateFleets();

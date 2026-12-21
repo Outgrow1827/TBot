@@ -32,8 +32,7 @@ namespace TBot.Ogame.Infrastructure.Models {
 		public Researches Researches { get; set; }
 
 		public override string ToString() {
-			string name = LogPrivacy.HideAccountInfo ? "Planet Name" : Name;
-			return $"{name} {Coordinate.ToString()}";
+			return $"{Name} {Coordinate.ToString()}";
 		}
 
 		public bool HasProduction() {
@@ -113,7 +112,7 @@ namespace TBot.Ogame.Infrastructure.Models {
 			int output = 0;
 			foreach (PropertyInfo prop in LFTechs.GetType().GetProperties()) {
 				if (prop.Name == techno.ToString()) {
-					output = (int) prop.GetValue(LFTechs);
+					output = (int) (prop.GetValue(LFTechs) ?? 0);
 				}
 			}
 			return output;

@@ -22,6 +22,7 @@ namespace Tbot.Workers {
 		private readonly Dictionary<Feature, DateTime> _lastRestartAttempt = new();
 
 		protected override bool RunsDuringSleep => true;
+		protected override bool PausesInManualMode => false;
 
 		// Checks every few minutes by design - logging every tick would flood the log.
 		protected override bool LogNextExecution => false;
@@ -89,12 +90,12 @@ namespace Tbot.Workers {
 				if (onCooldown) {
 					// Already tried restarting this one recently and it's stuck again (or still) -
 					// keep alerting so it doesn't go unnoticed, but stop hammering it with restarts.
-					await _tbotInstance.SendTelegramMessage($"🚨 Watchdog: worker \"{worker.GetWorkerName()}\" continua travado há {stuckFor:hh\\:mm\\:ss} mesmo após reinício recente. Pode ser um bug real - verifique manualmente!");
+					await _tbotInstance.SendTelegramMessage($"🚨 Watchdog: worker \"{worker.GetWorkerName()}\" is still stuck after {stuckFor:hh\\:mm\\:ss} despite a recent restart. This may be a real bug, check it manually.");
 					continue;
 				}
 				_lastRestartAttempt[worker.GetFeature()] = now;
 
-				await _tbotInstance.SendTelegramMessage($"🚨 Watchdog: worker \"{worker.GetWorkerName()}\" travado há {stuckFor:hh\\:mm\\:ss} (limite {maxStuck:hh\\:mm\\:ss}). Reiniciando automaticamente.");
+				await _tbotInstance.SendTelegramMessage($"🚨 Watchdog: worker \"{worker.GetWorkerName()}\" has been stuck for {stuckFor:hh\\:mm\\:ss} (limit {maxStuck:hh\\:mm\\:ss}). Restarting it automatically.");
 
 				try {
 					// A fresh semaphore unblocks a truly hung Execute() immediately, which restarting the timer alone would not, since the new tick would queue behind the stuck one.
@@ -103,7 +104,7 @@ namespace Tbot.Workers {
 					worker.RestartWorker(_ct, period, TimeSpan.FromSeconds(5));
 				} catch (Exception e) {
 					DoLog(LogLevel.Error, $"Watchdog: failed to restart worker \"{worker.GetWorkerName()}\": {e.Message}");
-					await _tbotInstance.SendTelegramMessage($"⚠️ Watchdog: falha ao tentar reiniciar \"{worker.GetWorkerName()}\" automaticamente: {e.Message}. Verifique manualmente!");
+					await _tbotInstance.SendTelegramMessage($"⚠️ Watchdog: failed to restart \"{worker.GetWorkerName()}\" automatically: {e.Message}. Check it manually.");
 				}
 			}
 

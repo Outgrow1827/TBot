@@ -17,6 +17,8 @@ namespace Tbot.Services {
 		public AllianceClass allianceClass;
 		public List<Celestial> celestials;
 		public List<Fleet> fleets;
+		// IDs of every fleet this bot sent; an outgoing Attack/Spy fleet missing here was sent by hand (see AutoFarm manual activity log).
+		public System.Collections.Concurrent.ConcurrentDictionary<int, byte> BotSentFleetIds = new();
 		public List<AttackerFleet> attacks;
 		public Slots slots;
 		public Researches researches;

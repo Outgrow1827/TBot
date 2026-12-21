@@ -25,6 +25,9 @@ namespace TBot.Ogame.Infrastructure.Enums {
 		BrainAutoFleetJumpGate = 16,
 		BrainAutoFleepJumpGate = 16,
 		Watchdog = 17,
+		AutoAnomaly = 18,
+		ControlCentreAutoResearch = 19,
+		LithiumConversion = 20,
 
 		BrainCelestialAutoMine = 101,
 		BrainCelestialLifeformAutoMine = 102,

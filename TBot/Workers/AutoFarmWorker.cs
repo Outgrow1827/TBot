@@ -16,7 +16,7 @@ using TBot.Ogame.Infrastructure;
 using Tbot.Common.Settings;
 
 namespace Tbot.Workers {
-	public class AutoFarmWorker : WorkerBase {
+	public partial class AutoFarmWorker : WorkerBase {
 		private readonly IOgameService _ogameService;
 		private readonly IFleetScheduler _fleetScheduler;
 		private readonly ICalculationService _calculationService;
@@ -32,105 +32,36 @@ namespace Tbot.Workers {
 		// WebUI-facing counterpart of the resolved-combat-report log line, using the same store pattern as the expedition/discovery results.
 		private FeatureResultsStore _farmResultsStore;
 
-		private async Task LogResolvedCombatReports(bool suppressLogging = false) {
-			if (_pendingCombatReports.Count == 0)
-				return;
-
-			foreach (var fleetId in _pendingCombatReports.Keys.ToList()) {
-				CombatReportSummary report;
-				try {
-					report = await _ogameService.GetCombatReportSummaryForFleet(fleetId);
-				} catch {
-					continue;
-				}
-
-				if (report == null || report.ID <= 0)
-					continue;
-
-				var target = _pendingCombatReports[fleetId];
-
-				bool probeLost = report.LostShipsAttacker != null &&
-					report.LostShipsAttacker.ContainsKey("EspionageProbe") &&
-					report.LostShipsAttacker["EspionageProbe"] > 0;
-
-				if (probeLost) {
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-						$"Combat report for {target}: EspionageProbe lost - blacklisting target.");
-					if (_farmTargetCache != null) {
-						int resetHours = SettingsService.GetSetting(_tbotInstance.InstanceSettings.AutoFarm.Blacklist, "ResetAfterHours", 168);
-						_farmTargetCache.Blacklist(target, DateTime.UtcNow.AddHours(resetHours));
-					}
-					var farmTarget = _tbotInstance.UserData.farmTargets.FirstOrDefault(t => t.Celestial.Coordinate.Equals(target));
-					if (farmTarget != null) {
-						farmTarget.State = FarmState.NotSuitable;
-					}
-					_pendingCombatReports.Remove(fleetId);
-					continue;
-				}
-
-				if (!suppressLogging)
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-						$"Combat report for attack on {target}: looted {report.Loot} " +
-						$"({report.Metal}M/{report.Crystal}C/{report.Deuterium}D), debris field {report.DebrisField}.");
-				_farmResultsStore.Add(new FeatureResultEntry {
-					Id = report.ID,
-					Coordinate = target.ToString(),
-					Summary = $"Looted {report.Loot} ({report.Metal}M/{report.Crystal}C/{report.Deuterium}D), debris field {report.DebrisField}.",
-					Resources = report.Loot > 0 ? $"{report.Metal}M/{report.Crystal}C/{report.Deuterium}D" : "",
-					Ships = "",
-					TimestampUtc = report.CreatedAt,
-					Metal = report.Metal,
-					Crystal = report.Crystal,
-					Deuterium = report.Deuterium
-				});
-				_pendingCombatReports.Remove(fleetId);
-			}
-		}
-
-		// FarmTargetCache (SQLite) is the single source of truth for FastFarm and ScanOnly data; inactive status is locked once marked and comes from universe view, not /api/players.xml.
-		private FarmTargetCache _farmTargetCache;
-
-		// Universe View Inactivity Checker - replaces PlayerStatusCache (/api/players.xml).
-		// Authoritative inactivity detection via galaxy scans (universe view).
-		private UniverseViewInactivityChecker _universeViewChecker;
-
-		// Shares the debris sightings from AutoFarm's galaxy scans into AutoHarvest's scan history instead of discarding them.
-		private TBotDataCache _harvestCache;
-
-		// Created once and reused across cycles: an in-memory snapshot of /api/highscore.xml with no per-cycle open/dispose.
-		private HighscorePlayerRankCache _highscoreRankCache;
-
-		// Legacy cache, no longer used for inactivity detection (the universe view checker replaced it).
-		private PlayerStatusCache _playerStatusCache;
-
-		// Tracks the single expendable probe-as-attack per target, used when espionage couldn't reveal the defenses; static so it survives worker re-instantiation.
-		private record DefenseProbeInfo(int FleetId, DateTime SentAt, DateTime? ArrivalTime, bool SeenReturning);
-		private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DefenseProbeInfo> _defenseProbeFleets = new();
-		// Keyed by instance alias plus the raw coordinate, not Coordinate.ToString(), which returns "[P:hidden]" for every coordinate when privacy mode is on.
-		private string DefenseProbeKey(Coordinate c) => $"{_tbotInstance.InstanceAlias}:{c.Galaxy}:{c.System}:{c.Position}:{c.Type}";
-
-		public AutoFarmWorker(ITBotMain parentInstance,
-			IOgameService ogameService,
-			IFleetScheduler fleetScheduler,
-			ICalculationService calculationService,
-			ITBotOgamedBridge tbotOgameBridge) :
-			base(parentInstance) {
-			_ogameService = ogameService;
-			_fleetScheduler = fleetScheduler;
-			_calculationService = calculationService;
-			_tbotOgameBridge = tbotOgameBridge;
-			string blacklistPath = $"autofarm_blacklist_{_tbotInstance.InstanceAlias}.json";
-			_blacklist = new AutoFarmBlacklist(blacklistPath);
-			_farmResultsStore = new FeatureResultsStore($"farm_results_{_tbotInstance.InstanceAlias}.json");
-			string successfulPath = $"autofarm_successful_{_tbotInstance.InstanceAlias}.json";
-			_successfulTargets = new AutoFarmSuccessfulTargets(successfulPath);
-			_stateStore = new AutoFarmStateStore($"autofarm_{_tbotInstance.InstanceAlias}.db");
-		}
 		// Reverted 2026-09-02 per explicit user request: Active:false now stops this worker
 		// completely again (no background attack-dispatching/log noise), same as every other worker.
 		// Combat-report resolution moved to OnDisabledTick so already-dispatched attacks still get
 		// their loot recorded in the results store while Active is off.
 		public override bool IsWorkerEnabledBySettings() => (bool) _tbotInstance.InstanceSettings.AutoFarm.Active;
+			private ManualActivityTracker _manualActivity;
+			private ManualActivityTracker ManualActivity => _manualActivity ??= new ManualActivityTracker(_tbotInstance);
+			private SharedTargetReservation _sharedTargetReservation;
+			private SharedTargetReservation SharedTargetReservation => _sharedTargetReservation ??= new SharedTargetReservation(_tbotInstance, _calculationService, GetSharedFarmStatePath, SharedBotName);
+
+		// Values the scan phase hands back to Execute (an async method cannot take ref parameters).
+		private sealed class ScanCycleState {
+			public bool FinishedFullScan;
+			public int SkippedEmptySystems;
+		}
+
+		// What Execute does after one attack dispatch: go on with the next target, leave the attack loop, or stop the worker.
+		private enum AttackDispatchResult {
+			Next,
+			StopLoop,
+			StopWorker
+		}
+
+		// What the scan phase does after trying to build the missing probes: go on, leave this system's target loop, or stop the scan.
+		private enum ProbeBuildOutcome {
+			Continue,
+			StopTargets,
+			StopScan
+		}
+
 		public override string GetWorkerName() {
 			return "AutoFarm";
 		}
@@ -148,1182 +79,11 @@ namespace Tbot.Workers {
 			await LogResolvedCombatReports(suppressLogging: true);
 		}
 
-		private void LoadPersistedTargets() {
-			if (_stateLoaded)
-				return;
-
-			_tbotInstance.UserData.farmTargets ??= new List<FarmTarget>();
-			foreach (var persisted in _stateStore.LoadTargets()) {
-				if (!persisted.ConsumedReportId.HasValue &&
-					persisted.State == FarmState.AttackSent &&
-					persisted.Report?.ID > 0) {
-					// Databases created before report consumption was persisted still
-					// contain the report that was used for this completed dispatch.
-					persisted.ConsumedReportId = persisted.Report.ID;
-				}
-
-				var current = _tbotInstance.UserData.farmTargets.FirstOrDefault(target =>
-					target?.Celestial?.Coordinate?.IsSame(persisted.Celestial.Coordinate) == true);
-				if (current == null) {
-					_tbotInstance.UserData.farmTargets.Add(persisted);
-					continue;
-				}
-
-				current.Celestial = persisted.Celestial;
-				current.State = persisted.State;
-				current.Report = persisted.Report;
-				current.ConsumedReportId = persisted.ConsumedReportId;
-			}
-
-			// Filter out targets whose player is marked as active (prevents attacking active players on restart)
-			if (_farmTargetCache != null) {
-				var activePlayerIds = _farmTargetCache.GetActivePlayerIds();
-				if (activePlayerIds.Count > 0) {
-					var removed = _tbotInstance.UserData.farmTargets
-						.Where(t => t?.Celestial is Planet p && p.Player?.ID > 0 && activePlayerIds.Contains(p.Player.ID))
-						.ToList();
-					foreach (var r in removed) {
-						var playerName = r.Celestial is Planet pl ? pl.Player?.Name : "unknown";
-						var playerId = r.Celestial is Planet pl2 ? pl2.Player?.ID ?? 0 : 0;
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-							$"LoadPersistedTargets: Removed target {r.Celestial.Coordinate} - player {playerName} (ID:{playerId}) is ACTIVE per universe view");
-					}
-					_tbotInstance.UserData.farmTargets.RemoveAll(t => t?.Celestial is Planet p && p.Player?.ID > 0 && activePlayerIds.Contains(p.Player.ID));
-				}
-			}
-
-			var cursor = _stateStore.LoadScanCursor();
-			if (cursor != null) {
-				_tbotInstance.UserData.autoFarmLastRangeIndex = cursor.RangeIndex;
-				_tbotInstance.UserData.autoFarmLastGalaxy = cursor.Galaxy;
-				_tbotInstance.UserData.autoFarmLastSystem = cursor.System;
-				_tbotInstance.UserData.autoFarmFullScanCompleted = cursor.FullScanCompleted;
-			}
-			_stateLoaded = true;
-		}
-
-		private void PersistTargets() {
-			_stateStore.ReplaceTargets(_tbotInstance.UserData.farmTargets, DateTime.UtcNow);
-		}
-
-		private void SaveScanCursor(int rangeIndex, int galaxy, int system) {
-			_tbotInstance.UserData.autoFarmLastRangeIndex = rangeIndex;
-			_tbotInstance.UserData.autoFarmLastGalaxy = galaxy;
-			_tbotInstance.UserData.autoFarmLastSystem = system;
-			_stateStore.SaveScanCursor(rangeIndex, galaxy, system, DateTime.UtcNow);
-		}
-
-		private TimeSpan GetSystemDataTtl() {
-			int days = SettingsService.GetSetting(_tbotInstance.InstanceSettings.AutoFarm,
-				"DaysToKeepOldSystemData", 7);
-			return TimeSpan.FromDays(Math.Max(1, days));
-		}
-
-		private TimeSpan GetEmptySystemCooldown() {
-			int days = SettingsService.GetSetting(_tbotInstance.InstanceSettings.AutoFarm,
-				"EmptySystemCooldownDays", 30);
-			return TimeSpan.FromDays(Math.Max(1, days));
-		}
-
-		/// <summary>KeepReportFor is the espionage report staleness limit for pending targets; FastFarmReportRetentionDays is the cache retention for scan-only entries.</summary>
-		private async Task PruneOldReports(List<Fleet> fleets) {
-			var newTime = await _tbotOgameBridge.GetDateTime();
-			var removeReports = _tbotInstance.UserData.farmTargets.Where(t => t.State == FarmState.AttackSent || (t.Report != null && DateTime.Compare(t.Report.Date.AddMinutes((double) _tbotInstance.InstanceSettings.AutoFarm.KeepReportFor), newTime) < 0)).ToList();
-			foreach (var remove in removeReports) {
-				if (remove.State == FarmState.AttackSent && AutoFarmAttackPolicy.IsAttackInProgress(remove, fleets)) {
-					_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm,
-						$"Keeping {remove} in AttackSent state while an attack fleet is still in progress.");
-					continue;
-				}
-
-				var updateReport = remove;
-				updateReport.State = FarmState.ProbesPending;
-				updateReport.Report = null;
-				_tbotInstance.UserData.farmTargets.Remove(remove);
-				_tbotInstance.UserData.farmTargets.Add(updateReport);
-			}
-		}
-
-		private async Task ProcessProbeRetries(List<Celestial> farmOrigins, Dictionary<int, long> celestialProbes, int slotsToLeaveFree, int freeSlots) {
-			var probeRetrySettings = _tbotInstance.InstanceSettings.AutoFarm.ProbeRetry;
-			if (probeRetrySettings == null)
-				return;
-
-			int maxRetries = SettingsService.GetSetting(probeRetrySettings, "MaxRetries", 3);
-			int retryDelaySeconds = SettingsService.GetSetting(probeRetrySettings, "RetryDelaySeconds", 300);
-			int blacklistAfterFailures = SettingsService.GetSetting(probeRetrySettings, "BlacklistAfterFailures", 5);
-			int blacklistHours = SettingsService.GetSetting(probeRetrySettings, "BlacklistHours", 24);
-
-			var now = await _tbotOgameBridge.GetDateTime();
-			var retryDelay = TimeSpan.FromSeconds(retryDelaySeconds);
-
-			var targetsToRetry = _tbotInstance.UserData.farmTargets
-				.Where(t => t.State == FarmState.ProbesSent && t.LastProbeSentAt.HasValue && (now - t.LastProbeSentAt.Value) >= retryDelay)
-				.ToList();
-
-			foreach (var target in targetsToRetry) {
-				if (freeSlots <= slotsToLeaveFree) {
-					_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, "No free slots for probe retry.");
-					break;
-				}
-
-				if (target.ProbeRetryCount >= maxRetries) {
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Target {target} reached max probe retries ({maxRetries}), blacklisting for {blacklistHours}h.");
-					_blacklist.AddTarget(target.Celestial.Coordinate, BlacklistReason.ProbeFailure, blacklistHours);
-					_farmTargetCache?.Blacklist(target.Celestial.Coordinate, DateTime.UtcNow.AddHours(blacklistHours));
-					string playerName = target.Report?.Username;
-					int blacklistPlayerId = (target.Celestial as Planet)?.Player?.ID ?? 0;
-					if (string.IsNullOrEmpty(playerName) && target.Celestial is Planet planet)
-						playerName = planet.Player?.Name;
-					if (!string.IsNullOrEmpty(playerName)) {
-						_blacklist.AddPlayer(playerName, BlacklistReason.ProbeFailure, blacklistHours, blacklistPlayerId);
-						_farmTargetCache?.BlacklistPlayer(playerName, DateTime.UtcNow.AddHours(blacklistHours), blacklistPlayerId);
-					}
-					
-					target.State = FarmState.NotSuitable;
-					continue;
-				}
-
-				_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Retrying probe on {target} (attempt {target.ProbeRetryCount + 1}/{maxRetries}).");
-
-				var closestCelestials = farmOrigins
-					.OrderBy(c => _calculationService.CalcDistance(c.Coordinate, target.Celestial.Coordinate, _tbotInstance.UserData.serverData)).ToList();
-
-				if (!closestCelestials.Any()) {
-					_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"No origin celestials available for retry on {target}.");
-					continue;
-				}
-
-				int neededProbes = GetNeededProbes(target);
-
-				var bestOrigin = await GetBestOrigin(closestCelestials, celestialProbes, target, neededProbes, slotsToLeaveFree, freeSlots);
-				freeSlots = bestOrigin.FreeSlots;
-
-				if (celestialProbes[bestOrigin.Origin.ID] < neededProbes) {
-					var tempCelestial = await _tbotOgameBridge.UpdatePlanet(bestOrigin.Origin, UpdateTypes.Ships);
-					celestialProbes.Remove(bestOrigin.Origin.ID);
-					celestialProbes.Add(bestOrigin.Origin.ID, tempCelestial.Ships.EspionageProbe);
-				}
-
-				if (celestialProbes[bestOrigin.Origin.ID] < neededProbes) {
-					_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Insufficient probes for retry on {target} ({celestialProbes[bestOrigin.Origin.ID]}/{neededProbes}).");
-					continue;
-				}
-
-				if (_calculationService.GetMissionsInProgress(bestOrigin.Origin.Coordinate, Missions.Spy, _tbotInstance.UserData.fleets).Any(f => f.Destination.IsSame(target.Celestial.Coordinate))) {
-					_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Probes already on route towards {target} (retry skipped).");
-					continue;
-				}
-
-				Ships ships = new();
-				ships.Add(Buildables.EspionageProbe, neededProbes);
-
-				_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Retrying spy on {target} from {bestOrigin.Origin} with {neededProbes} probes.");
-
-				_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
-				_tbotInstance.UserData.slots = await _tbotOgameBridge.UpdateSlots();
-				var slotBudget = GetCurrentSlotBudget(GetConfiguredCargoType());
-				if (slotBudget.AvailableSlots <= 0) {
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, "AutoFarm slot budget exhausted; no probe retry dispatched.");
-					break;
-				}
-
-				bestOrigin.Origin = await _tbotOgameBridge.UpdatePlanet(bestOrigin.Origin, UpdateTypes.Ships);
-				var availableProbes = bestOrigin.Origin.Ships.EspionageProbe;
-
-				if (availableProbes < neededProbes) {
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Insufficient probes on {bestOrigin.Origin} ({availableProbes}/{neededProbes}). Skipping retry for {target}.");
-					continue;
-				}
-
-				var fleetId = await _fleetScheduler.SendFleet(bestOrigin.Origin, ships, target.Celestial.Coordinate, Missions.Spy, Speeds.HundredPercent, null, _tbotInstance.UserData.userInfo.Class, false, true);
-
-				if (fleetId > (int) SendFleetCode.GenericError) {
-					freeSlots--;
-					celestialProbes[bestOrigin.Origin.ID] -= neededProbes;
-
-					target.ProbeRetryCount++;
-					target.LastProbeSentAt = now;
-
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Probe retry dispatched for {target} (fleet ID: {fleetId}, retry count: {target.ProbeRetryCount}).");
-				} else if (fleetId == (int) SendFleetCode.AfterSleepTime) {
-					break;
-				} else if (fleetId == (int) SendFleetCode.NotEnoughSlots) {
-					_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, "Another worker took the last available slot; pausing probe retries.");
-					break;
-				}
-			}
-		}
-
-		private Dictionary<int, long> GetCachedCelestialProbes(List<Celestial> origins) {
-			return (origins ?? new List<Celestial>())
-				.Where(celestial => celestial != null)
-				.GroupBy(celestial => celestial.ID)
-				.ToDictionary(
-					group => group.Key,
-					group => group.First().Ships?.EspionageProbe ?? 0);
-		}
-
-
-		private List<Celestial> GetFarmOrigins() {
-			List<Celestial> origins;
-			if (_tbotInstance.InstanceSettings.AutoFarm.Origin.Length > 0)
-				origins = _calculationService.ParseCelestialsList(_tbotInstance.InstanceSettings.AutoFarm.Origin, _tbotInstance.UserData.celestials);
-			else
-				origins = _tbotInstance.UserData.celestials;
-
-			return (origins ?? new List<Celestial>())
-				.Where(celestial => celestial?.Coordinate != null)
-				.GroupBy(celestial => $"{celestial.Coordinate.Galaxy}:{celestial.Coordinate.System}:{celestial.Coordinate.Position}:{celestial.Coordinate.Type}")
-				.Select(group => group.First())
-				.ToList();
-		}
-
-		private long GetMinDistanceFromOrigins(Coordinate targetCoord, List<Celestial> origins) {
-			if (targetCoord == null || origins == null || origins.Count == 0)
-				return long.MaxValue;
-			return origins.Where(o => o.Coordinate != null)
-				.Select(o => (long) _calculationService.CalcDistance(o.Coordinate, targetCoord, _tbotInstance.UserData.serverData))
-				.DefaultIfEmpty(long.MaxValue)
-				.Min();
-		}
-
-		private long GetDistance(Coordinate from, Coordinate to) {
-			if (from == null || to == null || _tbotInstance.UserData.serverData == null)
-				return long.MaxValue;
-			return _calculationService.CalcDistance(from, to, _tbotInstance.UserData.serverData);
-		}
-
-		private bool ShouldExcludeSystem(int galaxy, int system) {
-			bool excludeSystem = false;
-			foreach (var exclude in _tbotInstance.InstanceSettings.AutoFarm.Exclude) {
-				bool hasPosition = false;
-				foreach (var value in exclude.Keys)
-					if (value == "Position")
-						hasPosition = true;
-				if ((int) exclude.Galaxy == galaxy && (int) exclude.System == system && !hasPosition) {
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Skipping system {system.ToString()}: system in exclude list.");
-					excludeSystem = true;
-					break;
-				}
-			}
-			return excludeSystem;
-		}
-
-		// Persists only the scan's basic identity (coordinate, player, inactive flag) so a later cycle can rebuild the target list without a live scan; report detail is added by CacheUpsertFromReport.
-		private async Task CacheUpsertFromScan(Celestial celestial) {
-			var planet = celestial as Planet;
-			if (planet == null)
-				return;
-			var entry = _farmTargetCache.Get(planet.Coordinate) ?? new FarmTargetCacheEntry { Coordinate = planet.Coordinate };
-			entry.PlayerId = planet.Player?.ID ?? entry.PlayerId;
-			entry.PlayerName = planet.Player?.Name;
-			entry.PlayerRank = planet.Player?.Rank ?? entry.PlayerRank;
-			entry.IsAdministrator = planet.Administrator;
-			entry.IsBanned = planet.Banned;
-			entry.IsVacation = planet.Vacation;
-			entry.LastSeenDate = DateTime.UtcNow;
-
-			// Inactive status comes from the universe view scan and is locked once set, so it is never auto-cleared.
-			if (planet.Inactive) {
-				if (!entry.IsInactive || !entry.InactiveStatusLocked) {
-					entry.IsInactive = true;
-					entry.InactivitySource = "universe_view";
-					entry.InactiveSince ??= DateTime.UtcNow;
-					entry.InactiveStatusLocked = true; // ETERNAL persistence
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-						$"CacheUpsertFromScan: {planet.Coordinate} marked INACTIVE (eternal) via universe view");
-				}
-				// Player-level: mark player as potentially inactive
-				if (entry.PlayerId > 0 && !string.IsNullOrEmpty(entry.PlayerName)) {
-					_farmTargetCache.SetPlayerActivity(entry.PlayerId, entry.PlayerName, false, null);
-				}
-			} else {
-				// Planet is not inactive in universe view - mark PLAYER as ACTIVE immediately
-				// This prevents wasting fleets/probes on ANY of this player's coordinates
-				if (entry.PlayerId > 0 && !string.IsNullOrEmpty(entry.PlayerName)) {
-					_farmTargetCache.SetPlayerActivity(entry.PlayerId, entry.PlayerName, true, null);
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-						$"CacheUpsertFromScan: PLAYER {entry.PlayerName} (ID:{entry.PlayerId}) marked ACTIVE via universe view. All coordinates for this player will be skipped.");
-				}
-				// Planet-level: ONLY update if not already locked as inactive (eternal persistence)
-				if (!entry.InactiveStatusLocked) {
-					entry.IsInactive = false;
-					entry.InactivitySource = "universe_view";
-					_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm,
-						$"CacheUpsertFromScan: {planet.Coordinate} marked ACTIVE via universe view");
-				} else {
-					_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm,
-						$"CacheUpsertFromScan: {planet.Coordinate} remains INACTIVE (locked) despite universe view showing active - eternal persistence");
-				}
-			}
-
-			await _farmTargetCache.Upsert(entry);
-		}
-
-		// GetGalaxyInfo returns per-position debris data anyway, so record it into AutoHarvest's shared history instead of discarding it.
-		private void RecordDebrisFromScan(GalaxyInfo galaxyInfo) {
-			if (_harvestCache == null || galaxyInfo?.Planets == null)
-				return;
-			foreach (var planetInfo in galaxyInfo.Planets) {
-				if (planetInfo?.Debris == null || planetInfo.Debris.Resources.TotalResources <= 0)
-					continue;
-				_harvestCache.RecordDebrisSighting(galaxyInfo.Galaxy, galaxyInfo.System, planetInfo.Coordinate.Position, planetInfo.Debris.Resources.Metal, planetInfo.Debris.Resources.Crystal);
-			}
-		}
-
-		private async Task<List<Celestial>> GetScannedTargetsFromGalaxy(int galaxy, int system) {
-			DateTime nowUtc = DateTime.UtcNow;
-
-			// FastFarmMode replaces the live scan with a cached one; the cache age setting is in days and kept as its own key so an old minutes-based value can't be misread.
-			bool fastFarmMode = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "FastFarmMode") && (bool) _tbotInstance.InstanceSettings.AutoFarm.FastFarmMode;
-			double fastFarmMaxCacheAgeDays = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "FastFarmMaxCacheAgeDays") ? (double) _tbotInstance.InstanceSettings.AutoFarm.FastFarmMaxCacheAgeDays : 1;
-
-			if (fastFarmMode && _farmTargetCache != null) {
-				var scanAge = _farmTargetCache.GetSystemScanAge(galaxy, system);
-				if (scanAge != null && scanAge.Value.TotalDays < fastFarmMaxCacheAgeDays) {
-					var cachedEntries = _farmTargetCache.GetInRange(galaxy, system, system)
-						.Where(e => e.IsInactive && e.InactiveStatusLocked && !e.IsAdministrator && !e.IsBanned && !e.IsVacation)
-						.ToList();
-					// Filter out targets whose player is marked as active (player-level activity tracking)
-					var activePlayerIds = _farmTargetCache.GetActivePlayerIds();
-					if (activePlayerIds.Count > 0) {
-						var beforeCount = cachedEntries.Count;
-						cachedEntries = cachedEntries.Where(e => !activePlayerIds.Contains(e.PlayerId)).ToList();
-						if (cachedEntries.Count < beforeCount) {
-							_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, 
-								$"FastFarm: filtered out {beforeCount - cachedEntries.Count} targets in {galaxy}:{system} because their player is marked ACTIVE");
-						}
-					}
-					_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"FastFarm: reusing cached scan of {galaxy}:{system} ({cachedEntries.Count} target(s), scanned {scanAge.Value.TotalDays:F1}d ago) instead of a live galaxy scan.");
-					List<Celestial> cachedTargets = cachedEntries.Select(e => (Celestial) new Planet {
-						Coordinate = e.Coordinate,
-						Inactive = e.IsInactive,
-						Administrator = e.IsAdministrator,
-						Banned = e.IsBanned,
-						Vacation = e.IsVacation,
-						Player = new Player { ID = e.PlayerId, Name = e.PlayerName, Rank = e.PlayerRank }
-					}).ToList();
-					await _fleetScheduler.UpdateFleets();
-					cachedTargets.RemoveAll(t => _tbotInstance.UserData.fleets.Any(f => f.Destination.IsSame(t.Coordinate) && f.Mission == Missions.Attack));
-					// Universe View Inactivity Check: Use FarmTargetCache's eternal inactive status (InactiveStatusLocked)
-					// instead of /api/players.xml. Inactive status is now ETERNAL once marked via universe view.
-					var stillInactive = new List<Celestial>();
-					foreach (var t in cachedTargets) {
-						var coord = t.Coordinate;
-						var isInactive = await _universeViewChecker.IsInactiveViaUniverseView(coord, (t as Planet)?.Player?.ID);
-						if (isInactive == true) {
-							stillInactive.Add(t);
-						} else if (isInactive == false) {
-							_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"FastFarm: {t} is ACTIVE per universe view - dropping cached target.");
-						} else {
-							// Unknown - be conservative, keep the target (eternal persistence means we trust the DB)
-							_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"FastFarm: {t} status UNKNOWN via universe view - keeping cached target (eternal persistence).");
-							stillInactive.Add(t);
-						}
-					}
-					return stillInactive;
-				}
-			}
-
-			// Under ScanOnly the stored cache is always honored with the DaysToKeepOldSystemData setting, since there is no attack to protect against stale data.
-			bool scanOnlyForCache = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "ScanOnly")
-				&& (bool) _tbotInstance.InstanceSettings.AutoFarm.ScanOnly;
-			TimeSpan effectiveDataTtl = GetSystemDataTtl();
-			TimeSpan effectiveEmptyCooldown = scanOnlyForCache ? effectiveDataTtl : GetEmptySystemCooldown();
-
-			var cachedSnapshot = _stateStore.GetSystemSnapshot(galaxy, system);
-			var cacheDecision = AutoFarmSystemCachePolicy.GetDecision(
-				cachedSnapshot,
-				nowUtc,
-				effectiveDataTtl,
-				effectiveEmptyCooldown);
-			// The empty-system cooldown is only honored after the first full sweep of the ScanRange, so a freshly widened range really is scanned; under ScanOnly it always applies.
-			if (cacheDecision == AutoFarmSystemCacheDecision.Skip && (scanOnlyForCache || _tbotInstance.UserData.autoFarmFullScanCompleted)) {
-				_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm,
-					$"Skipping cached empty system {galaxy}:{system} until {cachedSnapshot.ObservedAtUtc.Add(effectiveEmptyCooldown):u}.");
-				return null;
-			}
-
-			// Reusing old planet data could hide a player who went inactive since the snapshot, so every system is scanned live until the first full sweep completes; under ScanOnly the cache is always honored.
-			if (cacheDecision == AutoFarmSystemCacheDecision.UseSnapshot && (scanOnlyForCache || _tbotInstance.UserData.autoFarmFullScanCompleted)) {
-				_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm,
-					$"Using cached galaxy data for {galaxy}:{system} ({(nowUtc - cachedSnapshot.ObservedAtUtc).TotalDays:F1} days old).");
-				var snapshotTargets = AutoFarmSystemPolicy.GetEligibleTargets(cachedSnapshot.Planets);
-				// Same guard as the live-scan path: never hand back a coordinate that already has an
-				// attack fleet on its way.
-				await _fleetScheduler.UpdateFleets();
-				snapshotTargets.RemoveAll(t => _tbotInstance.UserData.fleets.Any(f => f.Destination.IsSame(t.Coordinate) && f.Mission == Missions.Attack));
-
-				// This path bypasses the live scan, so FarmTargetCache (fed only by the live branch) stayed empty and FastFarmMode had nothing to reorder by; feed it here too.
-				if (_farmTargetCache != null) {
-					foreach (var target in snapshotTargets) {
-						await CacheUpsertFromScan(target);
-					}
-					_farmTargetCache.MarkSystemScanned(galaxy, system);
-				}
-
-				// The snapshot can be stale, so the inactive status is re-verified against the universe view before anyone is treated as still inactive.
-				var stillInactiveSnapshot = new List<Celestial>();
-				foreach (var t in snapshotTargets) {
-					var coord = t.Coordinate;
-					var isInactive = await _universeViewChecker.IsInactiveViaUniverseView(coord, (t as Planet)?.Player?.ID);
-					if (isInactive == true) {
-						stillInactiveSnapshot.Add(t);
-					} else if (isInactive == false) {
-						_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"{t} is ACTIVE per universe view - dropping cached target.");
-					} else {
-						// Unknown - be conservative, keep the target (eternal persistence means we trust the DB)
-						_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"{t} status UNKNOWN via universe view - keeping cached target (eternal persistence).");
-						stillInactiveSnapshot.Add(t);
-					}
-				}
-				return stillInactiveSnapshot;
-			}
-
-			GalaxyInfo galaxyInfo = null;
-			int retryCount = 0;
-			int maxRetries = 5;
-
-			while (retryCount < maxRetries) {
-				try {
-					galaxyInfo = await _ogameService.GetGalaxyInfo(galaxy, system);
-					RecordDebrisFromScan(galaxyInfo);
-					break;
-				} catch (Exception e) when (e.Message.Contains("system must be within") || e.Message.Contains("503") || e.Message.Contains("Service Unavailable")) {
-					retryCount++;
-					int waitSeconds = retryCount * 3;
-
-					_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Exception details: {e.Message}");
-					_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Galaxy scan failed. Retry {retryCount}/{maxRetries} in {waitSeconds}s...");
-
-					if (retryCount < maxRetries) {
-						await Task.Delay(waitSeconds * 1000);
-
-						try {
-							_tbotInstance.UserData.serverData = await _ogameService.GetServerData();
-							_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"ServerData after refresh: Systems={_tbotInstance.UserData.serverData.Systems}");
-						} catch (Exception serverDataEx) {
-							_tbotInstance.log(LogLevel.Error, LogSender.AutoFarm, $"Failed to refresh ServerData: {serverDataEx.Message}");
-						}
-
-						if (retryCount == 4 && _tbotInstance.UserData.serverData.Systems == 0) {
-							_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"ServerData broken. Root cause: {e.Message}. Restarting ogamed...");
-
-							try {
-								_ogameService.KillOgamedExecutable();
-								await Task.Delay(5000);
-								_ogameService.RerunOgamed();
-								await Task.Delay(10000);
-
-								try {
-									_tbotInstance.UserData.serverData = await _ogameService.GetServerData();
-									_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"ServerData after restart: Systems={_tbotInstance.UserData.serverData.Systems}");
-								} catch (Exception restartEx) {
-									_tbotInstance.log(LogLevel.Error, LogSender.AutoFarm, $"Failed to get ServerData after ogamed restart: {restartEx.Message}");
-								}
-							} catch (Exception ogamedEx) {
-								_tbotInstance.log(LogLevel.Error, LogSender.AutoFarm, $"Failed to restart ogamed: {ogamedEx.Message}");
-								_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Stacktrace: {ogamedEx.StackTrace}");
-							}
-						}
-					} else {
-						_tbotInstance.log(LogLevel.Error, LogSender.AutoFarm, $"Galaxy scan failed after {maxRetries} retries.");
-						throw;
-					}
-				}
-			}
-
-			if (galaxyInfo?.Planets == null) {
-				_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Galaxy scan returned no planet data for {galaxy}:{system}; this system will not be cached as empty.");
-				return null;
-			}
-
-			var planets = galaxyInfo.Planets.Where(p => p != null).ToList();
-			bool isEmptySystem = AutoFarmSystemPolicy.IsEmptySystem(planets);
-			_stateStore.SaveSystemSnapshot(galaxy, system, nowUtc, isEmptySystem, planets);
-
-			if (isEmptySystem)
-				_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"System {galaxy}:{system} is empty for AutoFarm; applying the configured long cooldown.");
-
-			List<Celestial> scannedTargets = AutoFarmSystemPolicy.GetEligibleTargets(planets);
-			await _fleetScheduler.UpdateFleets();
-			scannedTargets.RemoveAll(t => _tbotInstance.UserData.fleets.Any(f => f.Destination.IsSame(t.Coordinate) && f.Mission == Missions.Attack));
-
-			// Feed the FastFarm cache with what this live scan found, regardless of whether
-			// FastFarmMode is on right now - a later cycle with it enabled reuses this.
-			if (_farmTargetCache != null) {
-				foreach (var target in scannedTargets) {
-					await CacheUpsertFromScan(target);
-				}
-				_farmTargetCache.MarkSystemScanned(galaxy, system);
-			}
-
-			return scannedTargets;
-		}
-
-		private async Task<bool> IsTargetInMinimumRank(Celestial planet, List<Celestial> scannedTargets) {
-			if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "MinimumPlayerRank") && _tbotInstance.InstanceSettings.AutoFarm.MinimumPlayerRank != 0) {
-				int rank = 1;
-				if (planet.Coordinate.Type == Celestials.Planet) {
-					rank = (planet as Planet).Player.Rank;
-				} else if (scannedTargets.Any(t => t.HasCoords(new(planet.Coordinate.Galaxy, planet.Coordinate.System, planet.Coordinate.Position, Celestials.Planet)))) {
-					rank = (scannedTargets.Single(t => t.HasCoords(new(planet.Coordinate.Galaxy, planet.Coordinate.System, planet.Coordinate.Position, Celestials.Planet))) as Planet).Player.Rank;
-				} else {
-					// A sibling planet missing from the scan falls back to the cached player name and a fresh rank from highscore.xml, instead of defaulting to rank 1, which always passes the filter.
-					var cachedEntry = _farmTargetCache?.Get(new(planet.Coordinate.Galaxy, planet.Coordinate.System, planet.Coordinate.Position, Celestials.Planet));
-					if (!string.IsNullOrEmpty(cachedEntry?.PlayerName)) {
-						_highscoreRankCache ??= new HighscorePlayerRankCache(_ogameService);
-						rank = await _highscoreRankCache.GetRank(cachedEntry.PlayerName) ?? cachedEntry.PlayerRank;
-					}
-				}
-				if ((int) _tbotInstance.InstanceSettings.AutoFarm.MinimumPlayerRank < rank) {
-
-					_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Skipping {planet.ToString()}: player has rank {rank} that is greater than maximum configured {(int) _tbotInstance.InstanceSettings.AutoFarm.MinimumPlayerRank}.");
-					return false;
-				}
-			}
-			return true;
-		}
-
-		private bool ShouldExcludePlanet(Celestial planet) {
-			bool excludePlanet = false;
-			foreach (var exclude in _tbotInstance.InstanceSettings.AutoFarm.Exclude) {
-				bool hasPosition = false;
-				foreach (var value in exclude.Keys)
-					if (value == "Position")
-						hasPosition = true;
-				if ((int) exclude.Galaxy == planet.Coordinate.Galaxy && (int) exclude.System == planet.Coordinate.System && hasPosition && (int) exclude.Position == planet.Coordinate.Position) {
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Skipping {planet.ToString()}: celestial in exclude list.");
-					excludePlanet = true;
-					break;
-				}
-			}
-			return excludePlanet;
-		}
-
-		private bool IsDefenseProbeEnabled() =>
-			SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "ProbeAttackForDefenseCheck")
-			&& (bool) _tbotInstance.InstanceSettings.AutoFarm.ProbeAttackForDefenseCheck;
-
-		// Targets whose defenses espionage never reveals get one expendable probe sent as an attack: a returning probe means no defenses, a destroyed one means defenses, which is cheaper than re-scanning.
-		private async Task<int> SendDefenseProbeAttacks(int freeSlots, int slotsToLeaveFree) {
-			if (!IsDefenseProbeEnabled()) return freeSlots;
-
-			var targets = _tbotInstance.UserData.farmTargets
-				.Where(t => t.State == FarmState.ProbesRequired || t.State == FarmState.FailedProbesRequired)
-				.ToList();
-			if (!targets.Any()) return freeSlots;
-
-			_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-				$"ProbeAttack: sending 1 EP attack to {targets.Count} target(s) to check for defenses.");
-
-			List<Celestial> availCelestials = (_tbotInstance.InstanceSettings.AutoFarm.Origin.Length > 0)
-				? _calculationService.ParseCelestialsList(_tbotInstance.InstanceSettings.AutoFarm.Origin, _tbotInstance.UserData.celestials)
-				: _tbotInstance.UserData.celestials.ToList();
-
-			foreach (var target in targets) {
-				if (freeSlots <= slotsToLeaveFree) {
-					_tbotInstance.UserData.slots = await _tbotOgameBridge.UpdateSlots();
-					freeSlots = _tbotInstance.UserData.slots.Free;
-					if (freeSlots <= slotsToLeaveFree) break;
-				}
-
-				var ordered = availCelestials
-					.OrderBy(c => _calculationService.CalcDistance(c.Coordinate, target.Celestial.Coordinate, _tbotInstance.UserData.serverData))
-					.ToList();
-
-				Celestial origin = null;
-				foreach (var cel in ordered) {
-					var updated = await _tbotOgameBridge.UpdatePlanet(cel, UpdateTypes.Ships);
-					if (updated.Ships.EspionageProbe >= 1) {
-						origin = updated;
-						break;
-					}
-				}
-				if (origin == null) {
-					_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm,
-						$"ProbeAttack: no origin with probes for {target.Celestial.Coordinate}, skipping.");
-					continue;
-				}
-
-				Ships probeShip = new();
-				probeShip.Add(Buildables.EspionageProbe, 1);
-
-				_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-					$"ProbeAttack: attacking {target.Celestial.Coordinate} with 1 EP from {origin.Coordinate}.");
-
-				var fleetId = await _fleetScheduler.SendFleet(origin, probeShip, target.Celestial.Coordinate, Missions.Attack, Speeds.HundredPercent, null, _tbotInstance.UserData.userInfo.Class, false, true);
-
-				if (fleetId > (int) SendFleetCode.GenericError) {
-					freeSlots--;
-					_defenseProbeFleets[DefenseProbeKey(target.Celestial.Coordinate)] = new DefenseProbeInfo(fleetId, DateTime.UtcNow, null, false);
-					target.State = FarmState.DefenseProbing;
-				} else if (fleetId == (int) SendFleetCode.AfterSleepTime) {
-					break;
-				}
-
-				await Task.Delay(RandomizeHelper.CalcRandomInterval(IntervalType.LessThanFiveSeconds), _ct);
-			}
-			return freeSlots;
-		}
-
-		// Resolves probes from a previous cycle: a returning probe means no defenses and the real attack is queued, a destroyed one means defenses and the target is blacklisted.
-		private async Task ProcessDefenseProbingResults() {
-			if (!IsDefenseProbeEnabled() || _farmTargetCache == null) return;
-
-			var probingTargets = _tbotInstance.UserData.farmTargets
-				.Where(t => t.State == FarmState.DefenseProbing)
-				.ToList();
-			if (!probingTargets.Any()) return;
-
-			var now = await _tbotOgameBridge.GetDateTime();
-			_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
-
-			foreach (var target in probingTargets) {
-				string coordKey = DefenseProbeKey(target.Celestial.Coordinate);
-				if (!_defenseProbeFleets.TryGetValue(coordKey, out var info)) {
-					target.State = FarmState.ProbesPending;
-					target.Report = null;
-					continue;
-				}
-
-				var fleet = _tbotInstance.UserData.fleets.FirstOrDefault(f => f.ID == info.FleetId);
-
-				if (fleet != null) {
-					if (fleet.ReturnFlight) {
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-							$"ProbeAttack: EP returning from {coordKey} - no defenses, queuing attack.");
-						var cacheEntry = _farmTargetCache.Get(target.Celestial.Coordinate);
-						if (cacheEntry != null) {
-							cacheEntry.HasDefenses = false;
-							await _farmTargetCache.Upsert(cacheEntry);
-						}
-						// Same ScanOnly > FastFarmMode > AttackPending hierarchy as AutoFarmProcessReports, so a probe started before ScanOnly was enabled doesn't queue an attack afterwards.
-						bool scanOnly = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "ScanOnly")
-							&& (bool) _tbotInstance.InstanceSettings.AutoFarm.ScanOnly;
-						target.State = scanOnly ? FarmState.Idle : FarmState.AttackPending;
-						_defenseProbeFleets.TryRemove(coordKey, out _);
-					} else if (info.ArrivalTime == null) {
-						_defenseProbeFleets[coordKey] = info with { ArrivalTime = fleet.ArrivalTime };
-					}
-				} else {
-					if (info.SeenReturning) {
-						_defenseProbeFleets.TryRemove(coordKey, out _);
-					} else if (info.ArrivalTime.HasValue && info.ArrivalTime.Value.AddMinutes(5) < now) {
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-							$"ProbeAttack: EP not seen returning after arrival at {coordKey} - defenses present, blacklisting.");
-						var cacheEntry = _farmTargetCache.Get(target.Celestial.Coordinate);
-						if (cacheEntry != null) {
-							cacheEntry.HasDefenses = true;
-							await _farmTargetCache.Upsert(cacheEntry);
-						}
-						bool blacklistActiveProbe = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "Blacklist") &&
-							SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm.Blacklist, "Active") &&
-							(bool) _tbotInstance.InstanceSettings.AutoFarm.Blacklist.Active;
-						if (blacklistActiveProbe) {
-							int resetHours = SettingsService.GetSetting(_tbotInstance.InstanceSettings.AutoFarm.Blacklist, "ResetAfterHours", 168);
-							_farmTargetCache.Blacklist(target.Celestial.Coordinate, DateTime.UtcNow.AddHours(resetHours));
-							string playerName = target.Report?.Username;
-							int blacklistPlayerId = (target.Celestial as Planet)?.Player?.ID ?? 0;
-							if (string.IsNullOrEmpty(playerName) && target.Celestial is Planet planet)
-								playerName = planet.Player?.Name;
-							if (!string.IsNullOrEmpty(playerName)) {
-								_blacklist.AddPlayer(playerName, BlacklistReason.HasDefense, resetHours, blacklistPlayerId);
-								_farmTargetCache.BlacklistPlayer(playerName, DateTime.UtcNow.AddHours(resetHours), blacklistPlayerId);
-							}
-						}
-						target.State = FarmState.NotSuitable;
-						_defenseProbeFleets.TryRemove(coordKey, out _);
-					}
-				}
-			}
-		}
-
-		private double GetAcceptableFleetLossPercentage() {
-			return SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "AcceptableFleetLossPercentage")
-				? (double) _tbotInstance.InstanceSettings.AutoFarm.AcceptableFleetLossPercentage
-				: 0;
-		}
-
-		// Combat ships AutoFarm may use come from AutoFarm.Ships; cargo/utility ships in that object are never used to fight.
-		private List<Buildables> GetAllowedFarmCombatShips() {
-			List<Buildables> allowed = new();
-			if (!SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "Ships"))
-				return allowed;
-			var shipsSetting = _tbotInstance.InstanceSettings.AutoFarm.Ships;
-			Buildables[] combatTypes = {
-				Buildables.LightFighter, Buildables.HeavyFighter, Buildables.Cruiser, Buildables.Battleship,
-				Buildables.Battlecruiser, Buildables.Bomber, Buildables.Destroyer, Buildables.Deathstar,
-				Buildables.Reaper, Buildables.Pathfinder,
-			};
-			foreach (var type in combatTypes) {
-				if (SettingsService.IsSettingSet(shipsSetting, type.ToString()) && (bool) shipsSetting[type.ToString()])
-					allowed.Add(type);
-			}
-			return allowed;
-		}
-
-		// Simulates the battle at growing fleet sizes until one destroys the defender within the acceptable loss, and only then checks the loot is worth the ships expected to be lost.
-		private bool TryGetAcceptableCombatFleet(EspionageReport report, Ships availableShips, out Ships combatShips, out double predictedLossPercentage, out Resources predictedDebris) {
-			combatShips = new Ships();
-			predictedLossPercentage = 0;
-			predictedDebris = new Resources();
-			double acceptableLoss = GetAcceptableFleetLossPercentage();
-			if (acceptableLoss <= 0)
-				return false;
-			if (!report.HasFleetInformation || !report.HasDefensesInformation)
-				return false;
-
-			var allowedTypes = GetAllowedFarmCombatShips();
-			Ships maxCombatShips = new Ships();
-			foreach (var type in allowedTypes) {
-				long available = availableShips.GetAmount(type);
-				if (available > 0)
-					maxCombatShips.Add(type, available);
-			}
-			if (maxCombatShips.IsEmpty())
-				return false;
-
-			Defences defenderDefences = new() {
-				RocketLauncher = report.RocketLauncher ?? 0,
-				LightLaser = report.LightLaser ?? 0,
-				HeavyLaser = report.HeavyLaser ?? 0,
-				GaussCannon = report.GaussCannon ?? 0,
-				IonCannon = report.IonCannon ?? 0,
-				PlasmaTurret = report.PlasmaTurret ?? 0,
-				SmallShieldDome = report.SmallShieldDome ?? 0,
-				LargeShieldDome = report.LargeShieldDome ?? 0,
-			};
-			Ships defenderShips = new Ships()
-				.Add(Buildables.LightFighter, report.LightFighter ?? 0)
-				.Add(Buildables.HeavyFighter, report.HeavyFighter ?? 0)
-				.Add(Buildables.Cruiser, report.Cruiser ?? 0)
-				.Add(Buildables.Battleship, report.Battleship ?? 0)
-				.Add(Buildables.Battlecruiser, report.Battlecruiser ?? 0)
-				.Add(Buildables.Bomber, report.Bomber ?? 0)
-				.Add(Buildables.Destroyer, report.Destroyer ?? 0)
-				.Add(Buildables.Deathstar, report.Deathstar ?? 0)
-				.Add(Buildables.SmallCargo, report.SmallCargo ?? 0)
-				.Add(Buildables.LargeCargo, report.LargeCargo ?? 0)
-				.Add(Buildables.Recycler, report.Recycler ?? 0)
-				.Add(Buildables.Reaper, report.Reaper ?? 0)
-				.Add(Buildables.Pathfinder, report.Pathfinder ?? 0);
-			Researches defenderResearches = new() {
-				WeaponsTechnology = report.WeaponsTechnology ?? 0,
-				ShieldingTechnology = report.ShieldingTechnology ?? 0,
-				ArmourTechnology = report.ArmourTechnology ?? 0,
-			};
-
-			double minLootToRiskRatio = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "MinLootToRiskRatio")
-				? (double) _tbotInstance.InstanceSettings.AutoFarm.MinLootToRiskRatio : 1.0;
-			long lootValue = report.Loot(_tbotInstance.UserData.userInfo.Class).TotalResources;
-
-			// Fleet sizes are scanned from 10% to 100% of what the origin has, rounding each type up so low fractions don't round to 0.
-			Ships lastTriedShips = null;
-			for (int step = 1; step <= 10; step++) {
-				double fraction = step / 10.0;
-				Ships candidateShips = new Ships();
-				foreach (var type in allowedTypes) {
-					long max = maxCombatShips.GetAmount(type);
-					if (max <= 0)
-						continue;
-					long scaled = (long) Math.Ceiling(max * fraction);
-					if (scaled > max)
-						scaled = max;
-					if (scaled > 0)
-						candidateShips.Add(type, scaled);
-				}
-				if (candidateShips.IsEmpty())
-					continue;
-				if (lastTriedShips != null && candidateShips.ToString() == lastTriedShips.ToString())
-					continue;
-				lastTriedShips = candidateShips;
-
-				var result = CombatSimulator.SimulateBattle(candidateShips, _tbotInstance.UserData.researches, defenderShips, defenderDefences, defenderResearches);
-
-				if (!result.DefenderDestroyed)
-					continue;
-
-				if (result.AttackerLossPercentage > acceptableLoss) {
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Battle simulation on {report.Coordinate}: predicted fleet loss {result.AttackerLossPercentage:F1}% exceeds acceptable {acceptableLoss:F1}% even with {fraction:P0} of available combat ships, skipping.");
-					return false;
-				}
-
-				double riskedValue = candidateShips.GetFleetPoints() * 1000.0 * (result.AttackerLossPercentage / 100.0);
-				if (riskedValue > 0 && lootValue < riskedValue * minLootToRiskRatio) {
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Battle simulation on {report.Coordinate}: loot ({lootValue}) doesn't justify the resource value expected to be lost (~{riskedValue:F0}, ratio required {minLootToRiskRatio:F1}x) with {fraction:P0} of available combat ships, skipping.");
-					return false;
-				}
-
-				combatShips = candidateShips;
-				predictedLossPercentage = result.AttackerLossPercentage;
-				predictedDebris = EstimateDebrisField(result);
-				_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Battle simulation on {report.Coordinate}: defender destroyed in {result.Rounds} round(s) using {fraction:P0} of available combat ships, predicted fleet loss {predictedLossPercentage:F1}% (acceptable {acceptableLoss:F1}%), risked value ~{riskedValue:F0} vs loot {lootValue}, predicted debris ~{predictedDebris.TotalResources}.");
-				return true;
-			}
-
-			_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Battle simulation on {report.Coordinate}: defender NOT destroyed even with 100% of available combat ships, skipping.");
-			return false;
-		}
-
-		// Debris of a simulated battle, from real per-unit build costs and the universe's DebrisFactor; only computed for defended targets.
-		private Resources EstimateDebrisField(CombatSimulationResult result) {
-			Resources shipDebris = new();
-			foreach (var kv in new[] { result.AttackerShipsLost, result.DefenderShipsLost }) {
-				foreach (Buildables type in Enum.GetValues(typeof(Buildables))) {
-					long lost = kv.GetAmount(type);
-					if (lost <= 0)
-						continue;
-					var price = _calculationService.CalcPrice(type, 1);
-					shipDebris.Metal += price.Metal * lost;
-					shipDebris.Crystal += price.Crystal * lost;
-				}
-			}
-
-			Resources defenceDebris = new();
-			if (_tbotInstance.UserData.serverData.DebrisFactorDef > 0) {
-				foreach (Buildables type in Enum.GetValues(typeof(Buildables))) {
-					long lost = result.DefencesLost.GetAmount(type);
-					if (lost <= 0)
-						continue;
-					var price = _calculationService.CalcPrice(type, 1);
-					defenceDebris.Metal += price.Metal * lost;
-					defenceDebris.Crystal += price.Crystal * lost;
-				}
-			}
-
-			float debrisFactor = _tbotInstance.UserData.serverData.DebrisFactor;
-			float debrisFactorDef = _tbotInstance.UserData.serverData.DebrisFactorDef;
-			return new Resources(
-				metal: (long) (shipDebris.Metal * debrisFactor + defenceDebris.Metal * debrisFactorDef),
-				crystal: (long) (shipDebris.Crystal * debrisFactor + defenceDebris.Crystal * debrisFactorDef)
-			);
-		}
-
-		// Persists the report's last-known state so a later cycle has it before a fresh probe returns; scan skipping on that data is not wired up yet.
-		private async Task CacheUpsertFromReport(EspionageReport report) {
-			if (_farmTargetCache == null)
-				return;
-			var entry = _farmTargetCache.Get(report.Coordinate) ?? new FarmTargetCacheEntry { Coordinate = report.Coordinate };
-			
-			// Universe View Inactivity Detection: Espionage report confirms inactivity
-			// If report says inactive, reinforce the eternal lock
-			if (report.IsInactive) {
-				if (!entry.IsInactive || !entry.InactiveStatusLocked) {
-					entry.IsInactive = true;
-					entry.InactivitySource = "espionage_report";
-					entry.InactiveSince ??= DateTime.UtcNow;
-					entry.InactiveStatusLocked = true; // ETERNAL persistence
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-						$"CacheUpsertFromReport: {report.Coordinate} marked INACTIVE (eternal) via espionage report");
-				}
-			}
-			
-			entry.LastReportDate = report.Date;
-			entry.LastSeenDate = DateTime.UtcNow;
-			entry.LastKnownResources = new Resources(report.Metal, report.Crystal, report.Deuterium);
-			entry.PlayerClass = report.CharacterClass;
-			if (report.HasBuildingsInformation) {
-				entry.Buildings = new Buildings {
-					MetalMine = report.MetalMine ?? 0,
-					CrystalMine = report.CrystalMine ?? 0,
-					DeuteriumSynthesizer = report.DeuteriumSynthesizer ?? 0
-				};
-			}
-			if (report.HasDefensesInformation && report.HasFleetInformation) {
-				entry.HasDefenses = !report.IsDefenceless();
-				entry.HasFleet = !report.IsDefenceless();
-			}
-			await _farmTargetCache.Upsert(entry);
-		}
-
-		private void AddMoons(List<Celestial> scannedTargets) {
-			foreach (var t in scannedTargets.ToList()) {
-				var planet = t as Planet;
-				if (planet == null)
-					continue;
-				if (planet.Moon != null) {
-					Celestial tempCelestial = planet.Moon;
-					// Build a fresh Coordinate instead of mutating the planet's own instance
-					// (assigning then setting Type turned the planet's coordinate into a moon).
-					tempCelestial.Coordinate = new Coordinate(
-						t.Coordinate.Galaxy,
-						t.Coordinate.System,
-						t.Coordinate.Position,
-						Celestials.Moon);
-					scannedTargets.Add(tempCelestial);
-				}
-			}
-		}
-
-		private FarmTarget CheckDuplicatesAndGetExisting(Celestial planet) {
-			var exists = _tbotInstance.UserData.farmTargets.Where(t => t != null && t.Celestial.HasCoords(planet.Coordinate)).ToList();
-			if (exists.Count() > 1) {
-				var firstExisting = exists.First();
-				_tbotInstance.UserData.farmTargets.RemoveAll(c => c.Celestial.HasCoords(planet.Coordinate));
-				_tbotInstance.UserData.farmTargets.Add(firstExisting);
-				return firstExisting;
-			}
-			else if (exists.Count() == 1) {
-				return exists.First();
-			}
-			return null;
-		}
-
-		private FarmTarget GetFarmTarget(Celestial planet) {
-		bool blacklistActive = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "Blacklist") &&
-			SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm.Blacklist, "Active") &&
-			(bool) _tbotInstance.InstanceSettings.AutoFarm.Blacklist.Active;
-
-		if (blacklistActive && _blacklist.IsBlacklisted(planet.Coordinate)) {
-			var blacklistedTarget = _blacklist.GetBlacklistedTarget(planet.Coordinate);
-			_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Target {planet.ToString()} is blacklisted (Reason: {blacklistedTarget.Reason}). Skipping...");
-			return null;
-		}
-
-		// The SQLite target cache keeps its own, time-limited blacklist (used by the defense-probe
-		// flow); honour it too so a target blacklisted there isn't picked up again.
-		if (blacklistActive && _farmTargetCache != null && _farmTargetCache.IsBlacklisted(planet.Coordinate, out DateTime blacklistedUntil)) {
-			_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Target {planet.ToString()} is blacklisted until {blacklistedUntil}. Skipping...");
-			return null;
-		}
-
-		// Check player blacklist - if the player is blacklisted, skip all their planets
-		string playerName = planet is Planet p ? p.Player?.Name : null;
-		int blacklistPlayerId = (planet as Planet)?.Player?.ID ?? 0;
-		if (blacklistActive && _blacklist.IsPlayerBlacklisted(playerName, blacklistPlayerId)) {
-			var blacklistedPlayer = _blacklist.GetBlacklistedPlayer(playerName, blacklistPlayerId);
-			_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Player {playerName} is blacklisted (Reason: {blacklistedPlayer?.Reason}). Skipping {planet.ToString()}...");
-			return null;
-		}
-
-		if (blacklistActive && _farmTargetCache != null && !string.IsNullOrEmpty(playerName) && _farmTargetCache.IsPlayerBlacklisted(playerName, out DateTime playerBlacklistedUntil, blacklistPlayerId)) {
-			_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Player {playerName} is blacklisted until {playerBlacklistedUntil}. Skipping {planet.ToString()}...");
-			return null;
-		}
-
-		// Check player activity - if the player is marked as active, skip ALL their coordinates
-		// This avoids wasting fleets/probes on players who became active
-		int playerId = planet is Planet p2 ? p2.Player?.ID ?? 0 : 0;
-		if (playerId > 0 && _farmTargetCache != null) {
-			if (_farmTargetCache.IsPlayerActive(playerId, out DateTime lastChecked, out int? activityDays)) {
-				_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, 
-					$"Player {playerName} (ID:{playerId}) is ACTIVE per universe view (last checked: {lastChecked:u}, activity: {activityDays}d). Skipping ALL coordinates for this player: {planet.ToString()}");
-				return null;
-			}
-		}
-
-			var target = CheckDuplicatesAndGetExisting(planet);
-
-			if (target == null) {
-				target = new(planet, FarmState.ProbesPending);
-				_tbotInstance.UserData.farmTargets.Add(target);
-			} else {
-				target.Celestial = planet;
-
-				if (target.State == FarmState.Idle)
-					target.State = FarmState.ProbesPending;
-
-				if (target.State == FarmState.NotSuitable && target.Report != null) {
-					_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Target {planet.ToString()} marked as Not Suitable. Skipping...");
-					return null;
-				}
-
-				if (target.State == FarmState.ProbesSent || target.State == FarmState.AttackPending || target.State == FarmState.AttackSent) {
-					_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Target {planet.ToString()} marked as {target.State.ToString()}. Skipping...");
-					return null;
-				}
-			}
-			return target;
-		}
-
-		private int GetNeededProbes(FarmTarget target) {
-			int neededProbes = (int) _tbotInstance.InstanceSettings.AutoFarm.NumProbes;
-			if (target.State == FarmState.ProbesRequired)
-				neededProbes *= 3;
-			if (target.State == FarmState.FailedProbesRequired)
-				neededProbes *= 9;
-			return neededProbes;
-		}
-
-		// Cargo types AutoFarm may combine, biggest capacity first, read from the same AutoFarm.Ships object as the combat ships.
-		private static readonly Buildables[] CargoCapableTypes = { Buildables.LargeCargo, Buildables.SmallCargo, Buildables.Pathfinder };
-
-		private List<Buildables> GetAllowedFarmCargoShips() {
-			List<Buildables> allowed = new();
-			if (!SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "Ships"))
-				return allowed;
-			var shipsSetting = _tbotInstance.InstanceSettings.AutoFarm.Ships;
-			foreach (var type in CargoCapableTypes) {
-				if (SettingsService.IsSettingSet(shipsSetting, type.ToString()) && (bool) shipsSetting[type.ToString()])
-					allowed.Add(type);
-			}
-			return allowed;
-		}
-
-		// The first cargo type enabled in AutoFarm.Ships wins; the legacy PrimaryShip/CargoType settings are only a fallback when none is enabled.
-		private Buildables GetConfiguredCargoType() {
-			var allowedCargo = GetAllowedFarmCargoShips();
-			if (allowedCargo.Count > 0)
-				return allowedCargo[0];
-
-			if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "PrimaryShip")) {
-				string primaryRaw = (string) _tbotInstance.InstanceSettings.AutoFarm.PrimaryShip;
-				if (Enum.TryParse<Buildables>(primaryRaw, true, out var primaryType))
-					return primaryType;
-			}
-
-			if (!Enum.TryParse<Buildables>((string) _tbotInstance.InstanceSettings.AutoFarm.CargoType, true, out var cargoType))
-				return Buildables.LargeCargo;
-
-			return cargoType;
-		}
-
-		private AutoFarmSlotBudget GetCurrentSlotBudget(Buildables cargoType) {
-			return AutoFarmSlotPlanner.Calculate(
-				(int) _tbotInstance.InstanceSettings.AutoFarm.MaxSlots,
-				(int) (_tbotInstance.UserData.slots?.Free ?? 0),
-				(int) _tbotInstance.InstanceSettings.General.SlotsToLeaveFree,
-				_tbotInstance.UserData.fleets,
-				cargoType);
-		}
-
-		private class SpyOriginResult {
-			public SpyOriginResult(Celestial origin, int freeSlots) {
-				Origin = origin;
-				BackIn = 0;
-				FreeSlots = freeSlots;
-			}
-
-			public SpyOriginResult(Celestial origin, int backin, int freeSlots) {
-				Origin = origin;
-				BackIn = backin;
-				FreeSlots = freeSlots;
-			}
-			public Celestial Origin { get; set; }
-			public int BackIn { get; set; }
-			public int FreeSlots { get; set; }
-		}
-
-		private async Task<SpyOriginResult> GetBestOrigin(List<Celestial> closestCelestials,
-			Dictionary<int, long> celestialProbes,
-			FarmTarget target,
-			int neededProbes,
-			int slotsToLeaveFree,
-			int freeSlots) {
-			SpyOriginResult bestOrigin = new SpyOriginResult(closestCelestials.FirstOrDefault(), int.MaxValue, freeSlots);
-			foreach (var closest in closestCelestials) {
-				var tempCelestial = await _tbotOgameBridge.UpdatePlanet(closest, UpdateTypes.Ships);
-				celestialProbes.Remove(closest.ID);
-				celestialProbes.Add(closest.ID, tempCelestial.Ships.EspionageProbe);
-
-				if (celestialProbes[closest.ID] >= neededProbes) {
-					bestOrigin = new SpyOriginResult(closest, freeSlots);
-					break;
-				}
-
-				_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
-
-				if (freeSlots <= slotsToLeaveFree) {
-					var espionageMissions = _calculationService.GetMissionsInProgress(closest.Coordinate, Missions.Spy, _tbotInstance.UserData.fleets);
-					if (espionageMissions.Any()) {
-						var returningProbes = espionageMissions.Sum(f => f.Ships.EspionageProbe);
-						if (celestialProbes[closest.ID] + returningProbes >= neededProbes) {
-							var returningFleets = espionageMissions.OrderBy(f => f.BackIn).ToArray();
-							long probesCount = 0;
-							for (int i = 0; i < returningFleets.Length; i++) {
-								probesCount += returningFleets[i].Ships.EspionageProbe;
-								if (probesCount >= neededProbes) {
-									if (bestOrigin.BackIn > returningFleets[i].BackIn)
-										bestOrigin = new SpyOriginResult(closest, returningFleets[i].BackIn ?? int.MaxValue, freeSlots);
-									break;
-								}
-							}
-						}
-					}
-				} else {
-					_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Cannot spy {target.Celestial.Coordinate.ToString()} from {closest.Coordinate.ToString()}, insufficient probes ({celestialProbes[closest.ID]}/{neededProbes}).");
-					if (bestOrigin.BackIn < int.MaxValue)
-						continue;
-
-					tempCelestial = await _tbotOgameBridge.UpdatePlanet(closest, UpdateTypes.Constructions);
-					if (tempCelestial.Constructions.BuildingID == (int) Buildables.Shipyard || tempCelestial.Constructions.BuildingID == (int) Buildables.NaniteFactory) {
-						Buildables buildingInProgress = (Buildables) tempCelestial.Constructions.BuildingID;
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Skipping {tempCelestial.ToString()}: {buildingInProgress.ToString()} is upgrading.");
-						continue;
-					}
-					await Task.Delay(RandomizeHelper.CalcRandomInterval(IntervalType.LessThanFiveSeconds), _ct);
-					tempCelestial = await _tbotOgameBridge.UpdatePlanet(tempCelestial, UpdateTypes.Productions);
-					if (tempCelestial.Productions.Any(p => p.ID == (int) Buildables.EspionageProbe)) {
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Skipping {tempCelestial.ToString()}: Probes already building.");
-						continue;
-					}
-
-					await Task.Delay(RandomizeHelper.CalcRandomInterval(IntervalType.LessThanFiveSeconds), _ct);
-					var buildProbes = neededProbes - celestialProbes[closest.ID];
-					var cost = _calculationService.CalcPrice(Buildables.EspionageProbe, (int) buildProbes);
-					tempCelestial = await _tbotOgameBridge.UpdatePlanet(tempCelestial, UpdateTypes.Resources);
-					if (tempCelestial.Resources.IsEnoughFor(cost)) {
-						bestOrigin = new SpyOriginResult(closest, int.MaxValue, freeSlots);
-					}
-				}
-			}
-
-			if (bestOrigin.BackIn != 0) {
-				if (bestOrigin.BackIn != int.MaxValue) {
-					int interval = (int) ((1000 * bestOrigin.BackIn) + RandomizeHelper.CalcRandomInterval(IntervalType.LessThanFiveSeconds));
-					if (interval < 0)
-						interval = 1000;
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Not enough free slots {freeSlots}/{slotsToLeaveFree}. Waiting {TimeSpan.FromMilliseconds(interval)} for probes to return...");
-					await Task.Delay(interval, _ct);
-					bestOrigin.Origin = await _tbotOgameBridge.UpdatePlanet(bestOrigin.Origin, UpdateTypes.Ships);
-					bestOrigin.FreeSlots++;
-				}
-			}
-
-			return bestOrigin;
-		}
-
-		private async Task<int> WaitForFreeSlots(int freeSlots, int slotsToLeaveFree) {
-			if (freeSlots <= slotsToLeaveFree) {
-				_tbotInstance.UserData.slots = await _tbotOgameBridge.UpdateSlots();
-				freeSlots = _tbotInstance.UserData.slots.Free;
-			}
-
-			_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
-			while (freeSlots <= slotsToLeaveFree) {
-				_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
-				if (_tbotInstance.UserData.fleets.Any()) {
-					// Minimum poll interval: short farm flights make the next fleet due immediately, and without the floor the retry loop spins in sub-second intervals.
-					const int MinPollIntervalMs = 5000;
-					int interval = Math.Max(MinPollIntervalMs, (int) ((1000 * _tbotInstance.UserData.fleets.OrderBy(fleet => fleet.BackIn).First().BackIn) + RandomizeHelper.CalcRandomInterval(IntervalType.LessThanASecond)));
-					
-					// MaxWaitTime: limit how long to wait for a free slot before aborting the cycle
-					if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "MaxWaitTime") 
-						&& (int)_tbotInstance.InstanceSettings.AutoFarm.MaxWaitTime != 0 
-						&& interval > (int)_tbotInstance.InstanceSettings.AutoFarm.MaxWaitTime * 1000) {
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Out of fleet slots. Time to wait greater than set {(int)_tbotInstance.InstanceSettings.AutoFarm.MaxWaitTime} seconds. Stopping autofarm.");
-						return freeSlots;
-					}
-					
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Out of fleet slots. Waiting {TimeSpan.FromMilliseconds(interval)} for fleet to return...");
-					await Task.Delay(interval, _ct);
-					_tbotInstance.UserData.slots = await _tbotOgameBridge.UpdateSlots();
-					freeSlots = _tbotInstance.UserData.slots.Free;
-				} else {
-					_tbotInstance.log(LogLevel.Error, LogSender.AutoFarm, "Error: No fleet slots available and no fleets returning!");
-					throw new Exception("No fleet slots available and no fleets returning!");
-				}
-			}
-			return freeSlots;
-		}
-
 		protected override async Task Execute() {
 			bool stop = false;
 			bool stopAfterFullScan = false;
-			bool finishedFullScan = false;
-			int skippedEmptySystems = 0;
+			bool waitedForProbes = false;
+			var scan = new ScanCycleState();
 
 			await LogResolvedCombatReports();
 
@@ -1333,6 +93,7 @@ namespace Tbot.Workers {
 				// A fresh connection per cycle, so none is held open for the worker's whole lifetime.
 				_farmTargetCache?.Dispose();
 				_farmTargetCache = await FarmTargetCache.Load(_tbotInstance.InstanceSettingsPath, _tbotInstance.InstanceAlias);
+				await GetPlayersDatabase();
 				// Initialize Universe View Inactivity Checker (replaces PlayerStatusCache /api/players.xml)
 				// This is the authoritative inactivity detection for BOTH AutoFarm and FastFarm.
 				_universeViewChecker = new UniverseViewInactivityChecker(_ogameService, _farmTargetCache, _tbotInstance);
@@ -1351,14 +112,22 @@ namespace Tbot.Workers {
 					_tbotInstance.UserData.slots = await _tbotOgameBridge.UpdateSlots();
 					
 					int freeSlots = _tbotInstance.UserData.slots.Free;
-					int slotsToLeaveFree = (int) _tbotInstance.InstanceSettings.AutoFarm.SlotsToLeaveFree;
+					int slotsToLeaveFree = (int) _tbotInstance.InstanceSettings.General.SlotsToLeaveFree;
 					if (freeSlots <= slotsToLeaveFree) {
 						_tbotInstance.log(LogLevel.Warning, LogSender.FleetScheduler, "Unable to start auto farm, no slots available");
+						// Reading the reports needs no slot, so the targets are ready to be attacked as soon as one frees up.
+						try {
+							await AutoFarmProcessReports();
+							PersistTargets();
+						} catch (Exception e) {
+							_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Reading the reports without a free slot failed: {e.Message}");
+						}
 						return;
 					}
 
 					try {
 						_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
+						ManualActivity.DetectManualActivityFleets(_tbotInstance.UserData.fleets);
 						await PruneOldReports(_tbotInstance.UserData.fleets);
 						PersistTargets();
 
@@ -1370,6 +139,19 @@ namespace Tbot.Workers {
 						if (!scanOnlyMode)
 							freeSlots = await SendDefenseProbeAttacks(freeSlots, slotsToLeaveFree);
 
+						// Reports of probes sent in earlier cycles are read first, so the attack round runs before any new probe goes out.
+						try {
+							if (await RunAttackRound(slotsToLeaveFree) == AttackDispatchResult.StopWorker) {
+								stop = true;
+								return;
+							}
+						} catch (Exception e) {
+							_tbotInstance.log(LogLevel.Error, LogSender.AutoFarm, $"AutoFarm attack round exception: {e.Message}");
+							_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Stacktrace: {e.StackTrace}");
+						}
+						_tbotInstance.UserData.slots = await _tbotOgameBridge.UpdateSlots();
+						freeSlots = _tbotInstance.UserData.slots.Free;
+
 var farmOrigins = GetFarmOrigins();
 					var celestialProbes = GetCachedCelestialProbes(farmOrigins);
 					_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
@@ -1377,1016 +159,45 @@ var farmOrigins = GetFarmOrigins();
 					// Process probe retries for targets that didn't return a report in time
 					await ProcessProbeRetries(farmOrigins, celestialProbes, slotsToLeaveFree, freeSlots);
 
-					int numProbed = 0;
+					// Leftover targets from the last cycle are spied again before the scan; their new reports are processed with the rest.
+					if (!scanOnlyMode)
+						freeSlots = await RespyPendingTargets(farmOrigins, celestialProbes, slotsToLeaveFree, freeSlots, leftoversOnly: true);
 
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, "Detecting farm targets...");
-						bool stopAutoFarm = false;
-
-						var scanRanges = ((IEnumerable<dynamic>)_tbotInstance.InstanceSettings.AutoFarm.ScanRange).ToList();
-
-						var allScanRanges = ((IEnumerable<dynamic>)_tbotInstance.InstanceSettings.AutoFarm.ScanRange).ToList();
-						int totalSystemsAcrossAllGalaxies = allScanRanges.Sum(r => (int)r.EndSystem - (int)r.StartSystem + 1);
-						int instanceHash = Math.Abs(_tbotInstance.InstanceAlias.GetHashCode());
-						int minSpacing = 499;
-						int numSlotsGlobal = Math.Max(1, totalSystemsAcrossAllGalaxies / minSpacing);
-						int globalSlotIndex = instanceHash % numSlotsGlobal;
-						int globalOffset = globalSlotIndex * minSpacing;
-
-						int targetGalaxy = 1;
-						int targetSystem = 1;
-						int remainingOffset = globalOffset;
-						foreach (var r in allScanRanges) {
-							int systemsInRange = (int)r.EndSystem - (int)r.StartSystem + 1;
-							if (remainingOffset < systemsInRange) {
-								targetGalaxy = (int)r.Galaxy;
-								targetSystem = (int)r.StartSystem + remainingOffset;
-								break;
-							}
-							remainingOffset -= systemsInRange;
+						if (await RunScanPhase(farmOrigins, celestialProbes, slotsToLeaveFree, freeSlots, scan)) {
+							stop = true;
+							return;
 						}
-
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] Instance: {(LogPrivacy.HideAccountInfo ? "Instance Alias" : _tbotInstance.InstanceAlias)}");
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] Total systems across all galaxies: {totalSystemsAcrossAllGalaxies}");
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] Num slots globally: {numSlotsGlobal}");
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] Global slot index: {globalSlotIndex}");
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] Global offset: {globalOffset} systems");
-_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] Target Galaxy: {targetGalaxy}, Target System: {targetSystem}");
-
-						var orderedRanges = scanRanges
-							.OrderBy(r => (int)r.Galaxy)
-							.ThenBy(r => (int)r.StartSystem)
-							.ToList();
-
-						if (!orderedRanges.Any()) {
-							_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, "No scan ranges match galaxies with planets. Skipping AutoFarm.");
-							stopAutoFarm = true;
-						}
-
-						// Build a global list of all systems to visit across all ranges,
-						// then sort by distance from AutoFarm.Origin (closest first).
-						var farmOriginsForScan = GetFarmOrigins();
-						var allSystems = new List<(int Galaxy, int System, int RangeIndex)>();
-						for (int ri = 0; ri < orderedRanges.Count; ri++) {
-							var r = orderedRanges[ri];
-							int galaxy = (int)r.Galaxy;
-							int originalStartSystem = (int)r.StartSystem;
-							int endSystem = (int)r.EndSystem;
-							var systemsInRange = AutoFarmScanPlanner.EnumerateSystems(originalStartSystem, endSystem, originalStartSystem);
-							foreach (int sys in systemsInRange) {
-								allSystems.Add((galaxy, sys, ri));
-							}
-						}
-
-						// Sort by distance from origin (closest first)
-						allSystems = allSystems
-							.OrderBy(t => GetMinDistanceFromOrigins(new Coordinate(t.Galaxy, t.System, 1, Celestials.Planet), farmOriginsForScan))
-							.ToList();
-
-						// If resuming, find where we left off and start from there
-						int resumeIndex = 0;
-						if (_tbotInstance.UserData.autoFarmLastGalaxy != 0 || _tbotInstance.UserData.autoFarmLastSystem != 0) {
-							resumeIndex = allSystems.FindIndex(t => t.Galaxy == _tbotInstance.UserData.autoFarmLastGalaxy && t.System == _tbotInstance.UserData.autoFarmLastSystem);
-							if (resumeIndex < 0) resumeIndex = 0;
-						}
-
-						for (int sysIdx = resumeIndex; sysIdx < allSystems.Count; sysIdx++) {
-							if (stopAutoFarm)
-								break;
-							if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "TargetsProbedBeforeAttack") && ((int)_tbotInstance.InstanceSettings.AutoFarm.TargetsProbedBeforeAttack != 0) && numProbed >= (int)_tbotInstance.InstanceSettings.AutoFarm.TargetsProbedBeforeAttack) {
-								break;
-							}
-
-							int galaxy = allSystems[sysIdx].Galaxy;
-							int system = allSystems[sysIdx].System;
-							int rangeIndex = allSystems[sysIdx].RangeIndex;
-
-							bool excludeSystem = ShouldExcludeSystem(galaxy, system);
-							if (excludeSystem)
-								continue;
-
-							List<Celestial> scannedTargets;
-							try {
-								scannedTargets = await GetScannedTargetsFromGalaxy(galaxy, system);
-							} catch (Exception e) {
-								_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Skipping system {galaxy}:{system} after scan failure: {e.Message}");
-								continue;
-							}
-
-							if (scannedTargets == null) {
-								skippedEmptySystems++;
-								continue;
-							}
-
-							_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Found {scannedTargets.Count} targets on System {galaxy}:{system}");
-
-							if (!scannedTargets.Any()) {
-								continue;
-							}
-
-							if ((bool)_tbotInstance.InstanceSettings.AutoFarm.ExcludeMoons == false) {
-								AddMoons(scannedTargets);
-							}
-
-							// Order targets by distance from AutoFarm.Origin (closest first)
-							scannedTargets = scannedTargets
-								.OrderBy(t => GetMinDistanceFromOrigins(t.Coordinate, farmOriginsForScan))
-								.ToList();
-
-							foreach (Celestial planet in scannedTargets) {
-									if (stopAutoFarm)
-										break;
-									if (!await IsTargetInMinimumRank(planet, scannedTargets)) {
-										continue;
-									}
-
-									if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "TargetsProbedBeforeAttack") &&
-										_tbotInstance.InstanceSettings.AutoFarm.TargetsProbedBeforeAttack != 0 && numProbed >= (int) _tbotInstance.InstanceSettings.AutoFarm.TargetsProbedBeforeAttack) {
-										_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, "Maximum number of targets to probe reached, proceeding to attack.");
-										SaveScanCursor(rangeIndex, galaxy, system);
-										stopAutoFarm = true;
-										break;
-									}
-
-									if (ShouldExcludePlanet(planet))
-										continue;
-
-									var target = GetFarmTarget(planet);
-									if (target == null)
-										continue;
-
-									List<Celestial> tempCelestials = farmOrigins;
-
-									List<Celestial> closestCelestials = tempCelestials
-										.OrderByDescending(planet => planet.Coordinate.Type == Celestials.Moon)
-										.OrderBy(c => _calculationService.CalcDistance(c.Coordinate, target.Celestial.Coordinate, _tbotInstance.UserData.serverData)).ToList();
-
-									if (!closestCelestials.Any()) {
-										_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"No origin celestials available. Skipping target {target.Celestial.ToString()}");
-										continue;
-									}
-
-
-									int neededProbes = GetNeededProbes(target);
-
-									await Task.Delay(RandomizeHelper.CalcRandomInterval(IntervalType.LessThanFiveSeconds), _ct);
-
-									_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
-									_tbotInstance.UserData.slots = await _tbotOgameBridge.UpdateSlots();
-									var slotBudget = GetCurrentSlotBudget(GetConfiguredCargoType());
-									if (slotBudget.AvailableSlots <= 0) {
-										_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-											$"AutoFarm slot budget exhausted ({slotBudget.OwnedSlots}/{slotBudget.MaxSlots}); pausing further probes.");
-										SaveScanCursor(rangeIndex, galaxy, system);
-										stopAutoFarm = true;
-										break;
-									}
-
-									var bestOrigin = await GetBestOrigin(closestCelestials,
-										celestialProbes,
-										target,
-										neededProbes,
-										slotsToLeaveFree,
-										freeSlots);
-
-									freeSlots = bestOrigin.FreeSlots;
-
-									_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Best origin found: {bestOrigin.Origin.Name} ({bestOrigin.Origin.Coordinate.ToString()})");
-
-									if (_calculationService.GetMissionsInProgress(bestOrigin.Origin.Coordinate, Missions.Spy, _tbotInstance.UserData.fleets).Any(f => f.Destination.IsSame(target.Celestial.Coordinate))) {
-										_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Probes already on route towards {target.ToString()}.");
-										continue;
-									}
-									if (_calculationService.GetMissionsInProgress(bestOrigin.Origin.Coordinate, Missions.Attack, _tbotInstance.UserData.fleets).Any(f => f.Destination.IsSame(target.Celestial.Coordinate) && f.ReturnFlight == false)) {
-										_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Attack already on route towards {target.ToString()}.");
-										continue;
-									}
-
-									if (celestialProbes[bestOrigin.Origin.ID] < neededProbes) {
-										var tempCelestial = await _tbotOgameBridge.UpdatePlanet(bestOrigin.Origin, UpdateTypes.Ships);
-										celestialProbes.Remove(bestOrigin.Origin.ID);
-										celestialProbes.Add(bestOrigin.Origin.ID, tempCelestial.Ships.EspionageProbe);
-									}
-
-									if (celestialProbes[bestOrigin.Origin.ID] < neededProbes) {
-										_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Insufficient probes ({celestialProbes[bestOrigin.Origin.ID]}/{neededProbes}).");
-										if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "BuildProbes") && _tbotInstance.InstanceSettings.AutoFarm.BuildProbes == true) {
-											if (_tbotInstance.UserData.isSleeping) {
-												_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Skipping {bestOrigin.Origin.ToString()}: sleep mode active, not building probes.");
-												break;
-											}
-
-											var tempCelestial = await _tbotOgameBridge.UpdatePlanet(bestOrigin.Origin, UpdateTypes.Constructions);
-											if (tempCelestial.Constructions.BuildingID == (int) Buildables.Shipyard || tempCelestial.Constructions.BuildingID == (int) Buildables.NaniteFactory) {
-												Buildables buildingInProgress = (Buildables) tempCelestial.Constructions.BuildingID;
-												_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Skipping {tempCelestial.ToString()}: {buildingInProgress.ToString()} is upgrading.");
-												SaveScanCursor(rangeIndex, galaxy, system);
-												break;
-											}
-
-											tempCelestial = await _tbotOgameBridge.UpdatePlanet(bestOrigin.Origin, UpdateTypes.Productions);
-											if (tempCelestial.Productions.Any(p => p.ID == (int) Buildables.EspionageProbe)) {
-												_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Skipping {tempCelestial.ToString()}: Probes already building.");
-												SaveScanCursor(rangeIndex, galaxy, system);
-												break;
-											}
-
-											var buildProbes = neededProbes - celestialProbes[bestOrigin.Origin.ID];
-											var cost = _calculationService.CalcPrice(Buildables.EspionageProbe, (int) buildProbes);
-											tempCelestial = await _tbotOgameBridge.UpdatePlanet(bestOrigin.Origin, UpdateTypes.Resources);
-											if (tempCelestial.Resources.IsEnoughFor(cost)) {
-												_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"{tempCelestial.ToString()}: Building {buildProbes}x{Buildables.EspionageProbe.ToString()}");
-
-												try {
-													await _ogameService.BuildShips(tempCelestial, Buildables.EspionageProbe, buildProbes);
-													tempCelestial = await _tbotOgameBridge.UpdatePlanet(tempCelestial, UpdateTypes.Facilities);
-													int interval = (int) (_calculationService.CalcProductionTime(Buildables.EspionageProbe, (int) buildProbes, _tbotInstance.UserData.serverData, tempCelestial.Facilities) * 1000 + RandomizeHelper.CalcRandomInterval(IntervalType.AFewSeconds));
-													_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Production succesfully started. Waiting {TimeSpan.FromMilliseconds(interval)} for build order to finish...");
-													await Task.Delay(interval, _ct);
-													// Refresh the cached probe count after the build finished, otherwise the
-													// dispatch below still sees the pre-build number and skips the target.
-													var rebuiltCelestial = await _tbotOgameBridge.UpdatePlanet(bestOrigin.Origin, UpdateTypes.Ships);
-													celestialProbes[bestOrigin.Origin.ID] = rebuiltCelestial.Ships.EspionageProbe;
-												} catch {
-													_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, "Unable to start ship production.");
-												}
-											} else {
-												_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, "Not enough resources to build probes.");
-												_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
-												var spyMissions = _calculationService.GetMissionsInProgress(bestOrigin.Origin.Coordinate, Missions.Spy, _tbotInstance.UserData.fleets);
-												if (spyMissions.Any()) {
-													var spyMissionToWait = spyMissions.OrderBy(c => c.BackIn).First();
-													int interval = (int) ((1000 * spyMissionToWait.BackIn) + RandomizeHelper.CalcRandomInterval(IntervalType.LessThanASecond));
-													_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Waiting {TimeSpan.FromMilliseconds(interval)} for spy mission to return...");
-													await Task.Delay(interval);
-												} else {
-													_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"There are not enough probes or resources to build them. Skipping this AutoFarm Execution.");
-													SaveScanCursor(rangeIndex, galaxy, system);
-													stopAutoFarm = true;
-													break;
-												}
-											}
-										}
-									}
-
-									if (celestialProbes[bestOrigin.Origin.ID] >= neededProbes) {
-
-										Ships ships = new();
-										ships.Add(Buildables.EspionageProbe, neededProbes);
-
-										_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Spying {target.ToString()} from {bestOrigin.Origin.ToString()} with {neededProbes} probes.");
-
-										_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
-										_tbotInstance.UserData.slots = await _tbotOgameBridge.UpdateSlots();
-										slotBudget = GetCurrentSlotBudget(GetConfiguredCargoType());
-									if (slotBudget.AvailableSlots <= 0) {
-										_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-											$"AutoFarm slot budget exhausted ({slotBudget.OwnedSlots}/{slotBudget.MaxSlots}); no probe dispatched.");
-										SaveScanCursor(rangeIndex, galaxy, system);
-										stopAutoFarm = true;
-										break;
-									}
-
-										bestOrigin.Origin = await _tbotOgameBridge.UpdatePlanet(bestOrigin.Origin, UpdateTypes.Ships);
-										var availableProbes = bestOrigin.Origin.Ships.EspionageProbe;
-
-										if (availableProbes < neededProbes) {
-											_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-												$"Insufficient probes on {bestOrigin.Origin.ToString()} ({availableProbes}/{neededProbes}). Skipping {target.ToString()}.");
-											continue;
-										}
-
-										var fleetId = await _fleetScheduler.SendFleet(bestOrigin.Origin, ships, target.Celestial.Coordinate, Missions.Spy, Speeds.HundredPercent, null, _tbotInstance.UserData.userInfo.Class, false, true);
-
-										if (fleetId > (int) SendFleetCode.GenericError) {
-											freeSlots--;
-											numProbed++;
-											celestialProbes[bestOrigin.Origin.ID] -= neededProbes;
-
-											if (target.State == FarmState.ProbesRequired || target.State == FarmState.FailedProbesRequired)
-												continue;
-
-											_tbotInstance.UserData.farmTargets.Remove(target);
-											target.State = FarmState.ProbesSent;
-											target.LastProbeSentAt = await _tbotOgameBridge.GetDateTime();
-											_tbotInstance.UserData.farmTargets.Add(target);
-
-											continue;
-										} else if (fleetId == (int) SendFleetCode.AfterSleepTime) {
-											stop = true;
-											return;
-										} else if (fleetId == (int) SendFleetCode.NotEnoughSlots) {
-											_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, "Another worker took the last available slot; pausing AutoFarm instead of retrying repeatedly.");
-											SaveScanCursor(rangeIndex, galaxy, system);
-											stopAutoFarm = true;
-											break;
-										} else {
-											continue;
-										}
-									}
-								}
-							}
-
-						if (!stopAutoFarm && orderedRanges.Any()) {
-								SaveScanCursor(0, 0, 0);
-								 finishedFullScan = true;
-
-								 if (!_tbotInstance.UserData.autoFarmFullScanCompleted) {
-									 _tbotInstance.UserData.autoFarmFullScanCompleted = true;
-									 _stateStore.MarkFullScanCompleted(DateTime.UtcNow);
-									 _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-										 "First full sweep of all configured ScanRange systems completed - attacks will now be dispatched.");
-								 }
-
-								 _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-										"Full scan cycle completed, resetting scan position for next cycle");
-
-                              if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "StopAfterFullScan") &&
-                               (bool)_tbotInstance.InstanceSettings.AutoFarm.StopAfterFullScan) {
-
-									 _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-									"StopAfterFullScan=true -> Full scan completed. Attacks will be processed before AutoFarm stops.");
-								 }
-							 }
 
 					} catch (Exception e) {
 						_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Exception: {e.Message}");
 						_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Stacktrace: {e.StackTrace}");
-						_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, "Unable to parse scan range");
+						_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"AutoFarm cycle step failed, the rest of this cycle is skipped: {e.Message}");
 					}
 
-					if (skippedEmptySystems > 0)
-						_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Skipped {skippedEmptySystems} systems still in the empty-system cooldown.");
+					if (scan.SkippedEmptySystems > 0)
+						_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Skipped {scan.SkippedEmptySystems} systems still in the empty-system cooldown.");
 					PersistTargets();
 
 					_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
-					Fleet firstReturning = _calculationService.GetLastReturningEspionage(_tbotInstance.UserData.fleets);
-					if (firstReturning != null) {
-						int interval = (int) ((1000 * firstReturning.BackIn) + RandomizeHelper.CalcRandomInterval(IntervalType.AFewSeconds));
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Waiting {TimeSpan.FromMilliseconds(interval)} for all probes to return...");
-						await Task.Delay(interval, _ct);
-					}
+					// One line per cycle, so the effect of the blacklist can be read from the log.
+					var blockedByReason = string.Join(", ", _blacklist.GetAllBlacklisted().GroupBy(t => t.Reason).Select(g => $"{g.Key} {g.Count()}"));
+					var targetsByState = string.Join(", ", _tbotInstance.UserData.farmTargets.GroupBy(t => t.State).Select(g => $"{g.Key} {g.Count()}"));
+					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"AutoFarm summary: {_tbotInstance.UserData.farmTargets.Count} known targets ({(targetsByState == "" ? "none" : targetsByState)}); blocked coordinates: {(blockedByReason == "" ? "none" : blockedByReason)}.");
 
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, "Processing espionage reports of found inactives...");
-
-					await AutoFarmProcessReports();
-					PersistTargets();
-
-					_tbotInstance.UserData.slots = await _tbotOgameBridge.UpdateSlots();
-					_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
-					Buildables configuredCargoType = GetConfiguredCargoType();
-					List<RankSlotsPriority> rankSlotsPriority = new() {
-						new RankSlotsPriority(Feature.BrainAutoMine,
-							(int) _tbotInstance.InstanceSettings.General.SlotPriorityLevel.Brain,
-							((bool) _tbotInstance.InstanceSettings.Brain.Active && (bool) _tbotInstance.InstanceSettings.Brain.Transports.Active && ((bool) _tbotInstance.InstanceSettings.Brain.AutoMine.Active || (bool) _tbotInstance.InstanceSettings.Brain.AutoResearch.Active || (bool) _tbotInstance.InstanceSettings.Brain.LifeformAutoMine.Active || (bool) _tbotInstance.InstanceSettings.Brain.LifeformAutoResearch.Active)),
-							(int) _tbotInstance.InstanceSettings.Brain.Transports.MaxSlots,
-							(int) _tbotInstance.UserData.fleets.Count(f => f.Mission == Missions.Transport)),
-						new RankSlotsPriority(Feature.Expeditions,
-							(int) _tbotInstance.InstanceSettings.General.SlotPriorityLevel.Expeditions,
-							(bool) _tbotInstance.InstanceSettings.Expeditions.Active,
-							(int) _tbotInstance.UserData.slots.ExpTotal,
-							(int)_tbotInstance.UserData.slots.ExpInUse),
-						new RankSlotsPriority(Feature.AutoFarm,
-							(int) _tbotInstance.InstanceSettings.General.SlotPriorityLevel.AutoFarm,
-							(bool) _tbotInstance.InstanceSettings.AutoFarm.Active,
-							(int) _tbotInstance.InstanceSettings.AutoFarm.MaxSlots,
-							(int) _tbotInstance.UserData.fleets.Count(f => AutoFarmSlotPlanner.IsOwnedFleet(f, configuredCargoType))),
-						new RankSlotsPriority(Feature.Colonize,
-							(int) _tbotInstance.InstanceSettings.General.SlotPriorityLevel.AutoColonize,
-							(bool) _tbotInstance.InstanceSettings.AutoColonize.Active,
-							(bool) _tbotInstance.InstanceSettings.AutoColonize.IntensiveResearch.Active ?
-								(int) _tbotInstance.InstanceSettings.AutoColonize.IntensiveResearch.MaxSlots :
-								1,
-							(int) _tbotInstance.UserData.fleets.Count(f => f.Mission == Missions.Colonize)),
-						new RankSlotsPriority(Feature.AutoDiscovery,
-							(int) _tbotInstance.InstanceSettings.General.SlotPriorityLevel.AutoDiscovery,
-							(bool) _tbotInstance.InstanceSettings.AutoDiscovery.Active,
-							(int) _tbotInstance.InstanceSettings.AutoDiscovery.MaxSlots,
-							(int) _tbotInstance.UserData.fleets.Count(f => f.Mission == Missions.Discovery)),
-						new RankSlotsPriority(Feature.Harvest,
-							(int) _tbotInstance.InstanceSettings.General.SlotPriorityLevel.AutoHarvest,
-							(bool) _tbotInstance.InstanceSettings.AutoHarvest.Active,
-							(int) _tbotInstance.InstanceSettings.AutoHarvest.MaxSlots,
-							(int) _tbotInstance.UserData.fleets.Count(f => f.Mission == Missions.Harvest))
-					};
-					int MaxSlots = _calculationService.CalcSlotsPriority(Feature.AutoFarm, rankSlotsPriority, _tbotInstance.UserData.slots, _tbotInstance.UserData.fleets, (int) _tbotInstance.InstanceSettings.General.SlotsToLeaveFree);
-
-					// AttackPending targets loaded from the state store were never filtered by the current ScanRange, so a narrowed range still attacked old targets outside it.
-					bool IsWithinScanRange(Coordinate coord) {
-						if (coord == null)
-							return false;
-						foreach (var r in (IEnumerable<dynamic>) _tbotInstance.InstanceSettings.AutoFarm.ScanRange) {
-							if ((int) r.Galaxy == coord.Galaxy && coord.System >= (int) r.StartSystem && coord.System <= (int) r.EndSystem)
-								return true;
-						}
-						return false;
-					}
-
-					// Shared MinimumResources for both FastFarm and AutoFarm (persisted in FarmTargetCache)
-					long sharedMinimumResources = _farmTargetCache?.MinimumResources ?? 1000000L;
-
-					// Pre-filter: exclude targets whose player is marked as active (pre-flight check)
-					var activePlayerIds = _farmTargetCache?.GetActivePlayerIds() ?? new List<int>();
-
-					bool useWeightedScore = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "UseWeightedScore") && (bool)_tbotInstance.InstanceSettings.AutoFarm.UseWeightedScore;
-					double metalWeight = useWeightedScore && SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "MetalWeight") ? (double)_tbotInstance.InstanceSettings.AutoFarm.MetalWeight : 1.0;
-					double crystalWeight = useWeightedScore && SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "CrystalWeight") ? (double)_tbotInstance.InstanceSettings.AutoFarm.CrystalWeight : 1.0;
-					double deuteriumWeight = useWeightedScore && SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "DeuteriumWeight") ? (double)_tbotInstance.InstanceSettings.AutoFarm.DeuteriumWeight : 1.0;
-
-					var farmOriginsForAttack = GetFarmOrigins();
-
-					List<FarmTarget> attackTargets = _tbotInstance.UserData.farmTargets
-						.Where(t => t.State == FarmState.AttackPending && IsWithinScanRange(t.Celestial.Coordinate) && t.Report.Loot(_tbotInstance.UserData.userInfo.Class).TotalResources >= sharedMinimumResources)
-						.Where(t => !(t.Celestial is Planet p && p.Player?.ID > 0 && activePlayerIds.Contains(p.Player.ID)))
-						.ToList();
-
-					if (activePlayerIds.Count > 0) {
-						var filteredOut = _tbotInstance.UserData.farmTargets
-							.Where(t => t.State == FarmState.AttackPending && IsWithinScanRange(t.Celestial.Coordinate) && t.Report.Loot(_tbotInstance.UserData.userInfo.Class).TotalResources >= sharedMinimumResources)
-							.Where(t => t.Celestial is Planet p && p.Player?.ID > 0 && activePlayerIds.Contains(p.Player.ID))
-							.ToList();
-						foreach (var f in filteredOut) {
-							var playerName = f.Celestial is Planet pl ? pl.Player?.Name : "unknown";
-							var playerId = f.Celestial is Planet pl2 ? pl2.Player?.ID ?? 0 : 0;
-							_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-								$"Attack dispatch: Skipping target {f.Celestial.Coordinate} - player {playerName} (ID:{playerId}) is ACTIVE per universe view");
-						}
-					}
-
-					if (useWeightedScore && farmOriginsForAttack.Count > 0) {
-						// Calculate weighted score for each target: (M_w*M + C_w*C + D_w*D - fuel) / flight_time
-						// Using the closest origin for score calculation
-						_tbotInstance.UserData.researches = await _tbotOgameBridge.UpdateResearches();
-						_tbotInstance.UserData.celestials = await _tbotOgameBridge.UpdateCelestials();
-
-						foreach (var target in attackTargets) {
-							var loot = target.Report.Loot(_tbotInstance.UserData.userInfo.Class);
-							var bestOrigin = farmOriginsForAttack.OrderBy(o => GetDistance(o.Coordinate, target.Celestial.Coordinate)).First();
-							var originCelestial = _tbotInstance.UserData.celestials.FirstOrDefault(c => c.Coordinate.IsSame(bestOrigin.Coordinate));
-							if (originCelestial == null) continue;
-
-							var cargoShipType = configuredCargoType;
-							if (cargoShipType == Buildables.Null) continue;
-
-							var numCargo = _calculationService.CalcShipNumberForPayload(loot, cargoShipType, _tbotInstance.UserData.researches.HyperspaceTechnology, _tbotInstance.UserData.serverData, originCelestial.LFBonuses?.GetShipCargoBonus(cargoShipType) ?? 0, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
-							if (numCargo <= 0) continue;
-
-							var ships = new Ships().Add(cargoShipType, numCargo);
-
-							// Add configured combat ships
-							foreach (var shipSetting in _tbotInstance.InstanceSettings.AutoFarm.Ships) {
-								if ((bool)shipSetting.Value) {
-									var buildable = Enum.Parse<Buildables>(shipSetting.Key);
-									if (buildable != cargoShipType && buildable != Buildables.EspionageProbe && buildable != Buildables.Recycler && buildable != Buildables.Pathfinder) {
-										// Use a default count (will be refined during actual dispatch)
-										ships.SetAmount(buildable, 100);
-									}
-								}
-							}
-
-							long flightTime = _calculationService.CalcFlightTime(bestOrigin.Coordinate, target.Celestial.Coordinate, ships, Missions.Attack, (decimal)_tbotInstance.InstanceSettings.AutoFarm.FleetSpeed, _tbotInstance.UserData.researches, _tbotInstance.UserData.serverData, originCelestial.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.allianceClass);
-							if (flightTime <= 0) flightTime = 1;
-
-							long fuel = _calculationService.CalcFuelConsumption(bestOrigin.Coordinate, target.Celestial.Coordinate, ships, Missions.Attack, flightTime, _tbotInstance.UserData.researches, _tbotInstance.UserData.serverData, originCelestial.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.allianceClass);
-
-							double weightedValue = metalWeight * loot.Metal + crystalWeight * loot.Crystal + deuteriumWeight * loot.Deuterium;
-							double score = (weightedValue - fuel) / flightTime;
-
-							target.Score = score;
+					// The probes are awaited only in the last cycle (StopAfterFullScan); otherwise their reports are read at the start of the next cycle.
+					if (stopAfterFullScan && scan.FinishedFullScan) {
+						waitedForProbes = true;
+						// Only AutoFarm's own probes count: the account-wide list also holds the user's and the Defender's, and waiting for those once stalled a cycle for 15 hours.
+						int? ownProbeSeconds = _ownProbes.SecondsUntilAllReturned(_tbotInstance.UserData.fleets);
+						if (ownProbeSeconds.HasValue) {
+							int interval = (int) ((1000L * ownProbeSeconds.Value) + RandomizeHelper.CalcRandomInterval(IntervalType.AFewSeconds));
+							_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Waiting {TimeSpan.FromMilliseconds(interval)} for all probes to return...");
+							await Task.Delay(interval, _ct);
 						}
 
-						// Distance is a ThenBy here: a plain OrderBy after OrderByDescending replaces the previous sort and would discard the weighted score entirely.
-						attackTargets = attackTargets
-							.OrderByDescending(t => t.Score)
-							.ThenBy(t => GetMinDistanceFromOrigins(t.Celestial.Coordinate, farmOriginsForAttack))
-							.ToList();
-					} else {
-						// Legacy PreferedResource sort; target.Score is filled in too, so the tie-break doesn't treat every target as tied and randomize the whole list.
-						Func<FarmTarget, long> legacyMetric = _tbotInstance.InstanceSettings.AutoFarm.PreferedResource switch {
-							"Metal" => t => t.Report.Loot(_tbotInstance.UserData.userInfo.Class).Metal,
-							"Crystal" => t => t.Report.Loot(_tbotInstance.UserData.userInfo.Class).Crystal,
-							"Deuterium" => t => t.Report.Loot(_tbotInstance.UserData.userInfo.Class).Deuterium,
-							_ => t => t.Report.Loot(_tbotInstance.UserData.userInfo.Class).TotalResources,
-						};
-						foreach (var t in attackTargets) t.Score = legacyMetric(t);
-						attackTargets = attackTargets.OrderByDescending(legacyMetric)
-							.ThenBy(t => GetMinDistanceFromOrigins(t.Celestial.Coordinate, farmOriginsForAttack)).ToList();
-					}
-
-					// Tie-break randomizes only among targets within 3% of the best score, so near-identical targets don't always fire in the same order without diluting the ranking.
-					if (attackTargets.Count > 1) {
-						var bestScore = attackTargets.Max(t => t.Score);
-						var threshold = bestScore * 0.97;
-						var topGroup = attackTargets.Where(t => t.Score >= threshold).ToList();
-						if (topGroup.Count > 1) {
-							var rnd = new Random();
-							var randomizedTop = topGroup.OrderBy(_ => rnd.Next()).ToList();
-							var remaining = attackTargets.Where(t => t.Score < threshold).ToList();
-							attackTargets = randomizedTop.Concat(remaining).ToList();
-						}
-					}
-
-					bool scanOnly = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "ScanOnly")
-						&& (bool) _tbotInstance.InstanceSettings.AutoFarm.ScanOnly;
-					if (scanOnly) {
-						// ScanOnly classifies every report but never dispatches a cargo attack, while still honoring the normal cache.
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-							$"ScanOnly=true: {attackTargets.Count()} target(s) currently classified as attack-pending, not dispatched.");
-						return;
-					}
-
-					if (!_tbotInstance.UserData.autoFarmFullScanCompleted) {
-						// With a large ScanRange the scan spans many cycles, so dispatching is held back until the first full sweep completes; reports keep being classified meanwhile.
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-							$"Holding {attackTargets.Count()} pending attack(s): waiting for the first full sweep of all ScanRange systems to complete before dispatching any attack.");
-						return;
-					}
-
-					if (attackTargets.Count() > 0) {
-						var resourceAmount = new Resources();
-						attackTargets.ForEach(target => resourceAmount = resourceAmount.Sum(target.Report.Loot(_tbotInstance.UserData.userInfo.Class)));
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Attacking suitable farm targets... (Estimated total profit: {resourceAmount.TransportableResources})");
-					} else {
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, "No suitable targets found.");
-						return;
-					}
-
-					Buildables cargoShip = configuredCargoType;
-					if (cargoShip == Buildables.Null) {
-						_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, "Unable to send attack: cargoShip is Null");
-						return;
-					}
-					if (cargoShip == Buildables.EspionageProbe && _tbotInstance.UserData.serverData.ProbeCargo == 0) {
-						_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, "Unable to send attack: cargoShip set to EspionageProbe, but this universe does not have probe cargo.");
-						return;
-					}
-
-					_tbotInstance.UserData.researches = await _tbotOgameBridge.UpdateResearches();
-					_tbotInstance.UserData.celestials = await _tbotOgameBridge.UpdateCelestials();
-					int attackTargetsCount = 0;
-					decimal lootFuelRatio = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "MinLootFuelRatio") ? (decimal) _tbotInstance.InstanceSettings.AutoFarm.MinLootFuelRatio : (decimal) 0.0001;
-					decimal speed = 0;
-
-					// Adaptive throttling: delay between fleet sends based on number of active targets
-					// Formula: max(500ms, 3000ms / targetCount) - fewer targets = more delay, more targets = less delay
-					int throttlingDelayMs = Math.Max(500, 3000 / Math.Max(1, attackTargets.Count));
-
-					foreach (FarmTarget target in attackTargets) {
-						attackTargetsCount++;
-						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Attacking target {attackTargetsCount}/{attackTargets.Count()} at {target.Celestial.Coordinate.ToString()} for {target.Report.Loot(_tbotInstance.UserData.userInfo.Class).TransportableResources}.");
-						var loot = target.Report.Loot(_tbotInstance.UserData.userInfo.Class);
-						cargoShip = configuredCargoType; // reset to primary at the start of every target - see fallback below
-						Celestial tempCelestial = _tbotInstance.UserData.celestials.FirstOrDefault(c => c.Coordinate.Type == Celestials.Planet);
-						tempCelestial = await _tbotOgameBridge.UpdatePlanet(tempCelestial, UpdateTypes.LFBonuses);
-						float cargoBonus = tempCelestial.LFBonuses?.GetShipCargoBonus(cargoShip) ?? 0;
-						var numCargo = _calculationService.CalcShipNumberForPayload(loot, cargoShip, _tbotInstance.UserData.researches.HyperspaceTechnology, _tbotInstance.UserData.serverData, cargoBonus, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
-						if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "CargoSurplusPercentage") && (double) _tbotInstance.InstanceSettings.AutoFarm.CargoSurplusPercentage > 0) {
-							numCargo = (long) Math.Round(numCargo + (numCargo / 100 * (double) _tbotInstance.InstanceSettings.AutoFarm.CargoSurplusPercentage), 0);
-						}
-						var attackingShips = new Ships().Add(cargoShip, numCargo);
-
-						List<Celestial> tempCelestials = (_tbotInstance.InstanceSettings.AutoFarm.Origin.Length > 0) ? _calculationService.ParseCelestialsList(_tbotInstance.InstanceSettings.AutoFarm.Origin, _tbotInstance.UserData.celestials) : _tbotInstance.UserData.celestials;
-						List<Celestial> closestCelestials = tempCelestials
-							.OrderByDescending(planet => planet.Coordinate.Type == Celestials.Moon)
-							.OrderBy(c => _calculationService.CalcDistance(c.Coordinate, target.Celestial.Coordinate, _tbotInstance.UserData.serverData))
-							.ToList();
-
-						Celestial fromCelestial = null;
-						foreach (var c in closestCelestials) {
-							tempCelestial = await _tbotOgameBridge.UpdatePlanet(c, UpdateTypes.Ships);
-							tempCelestial = await _tbotOgameBridge.UpdatePlanet(tempCelestial, UpdateTypes.Resources);
-							tempCelestial = await _tbotOgameBridge.UpdatePlanet(tempCelestial, UpdateTypes.LFBonuses);
-
-							// The primary cargo type is topped up with every other enabled cargo type at the same origin, so the fleet is mixed instead of switching types; capacity per type scales linearly from a single ship.
-							long minKeep = (long) _tbotInstance.InstanceSettings.AutoFarm.MinCargosToKeep;
-							long availablePrimary = tempCelestial.Ships != null ? Math.Max(0, tempCelestial.Ships.GetAmount(cargoShip) - minKeep) : 0;
-							bool hasEnough = availablePrimary >= numCargo;
-							if (!hasEnough && tempCelestial.Ships != null) {
-								var fallbackTypes = GetAllowedFarmCargoShips().Where(t => t != cargoShip).ToList();
-								if (fallbackTypes.Count > 0) {
-									long totalLoot = target.Report.Loot(_tbotInstance.UserData.userInfo.Class).TotalResources;
-									long coveredCapacity = _calculationService.CalcFleetCapacity(new Ships().Add(cargoShip, availablePrimary), _tbotInstance.UserData.serverData, _tbotInstance.UserData.researches.HyperspaceTechnology, tempCelestial.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
-									var combined = new Ships().Add(cargoShip, availablePrimary);
-									var contributionsLog = new List<string>();
-									foreach (var fallbackType in fallbackTypes) {
-										if (coveredCapacity >= totalLoot) break;
-										long remainingCapacity = Math.Max(0, totalLoot - coveredCapacity);
-										long capacityPerShip = _calculationService.CalcFleetCapacity(new Ships().Add(fallbackType, 1), _tbotInstance.UserData.serverData, _tbotInstance.UserData.researches.HyperspaceTechnology, tempCelestial.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
-										if (capacityPerShip <= 0) continue;
-										long neededOfType = (long) Math.Ceiling(remainingCapacity / (double) capacityPerShip);
-										if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "CargoSurplusPercentage") && (double) _tbotInstance.InstanceSettings.AutoFarm.CargoSurplusPercentage > 0) {
-											neededOfType = (long) Math.Round(neededOfType + (neededOfType / 100 * (double) _tbotInstance.InstanceSettings.AutoFarm.CargoSurplusPercentage), 0);
-										}
-										long availableOfType = Math.Max(0, tempCelestial.Ships.GetAmount(fallbackType) - minKeep);
-										long usedOfType = Math.Min(neededOfType, availableOfType);
-										if (usedOfType <= 0) continue;
-										combined.Add(fallbackType, usedOfType);
-										coveredCapacity += _calculationService.CalcFleetCapacity(new Ships().Add(fallbackType, usedOfType), _tbotInstance.UserData.serverData, _tbotInstance.UserData.researches.HyperspaceTechnology, tempCelestial.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
-										contributionsLog.Add($"{usedOfType} {fallbackType}");
-									}
-									// With no primary cargo ships available, the reported primary switches to whichever fallback type actually carries the fleet.
-									if (coveredCapacity >= totalLoot) {
-										if (availablePrimary > 0) {
-											_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Insufficient {cargoShip} on {tempCelestial.Coordinate} ({availablePrimary}/{numCargo}), combining with {string.Join(", ", contributionsLog)}.");
-										} else {
-											_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"No {cargoShip} on {tempCelestial.Coordinate}, using {string.Join(", ", contributionsLog)} instead.");
-										}
-										attackingShips = combined;
-										numCargo = availablePrimary; // kept as the primary-type count for downstream logging only
-										hasEnough = true;
-									}
-								}
-							}
-							if (hasEnough) {
-								speed = 0;
-								if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "MinLootFuelRatio") && _tbotInstance.InstanceSettings.AutoFarm.MinLootFuelRatio != 0) {
-									long maxFlightTime = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "MaxFlightTime") ? (long) _tbotInstance.InstanceSettings.AutoFarm.MaxFlightTime : 86400;
-									var optimalSpeed = _calculationService.CalcOptimalFarmSpeed(tempCelestial.Coordinate, target.Celestial.Coordinate, attackingShips, target.Report.Loot(_tbotInstance.UserData.userInfo.Class), lootFuelRatio, maxFlightTime, _tbotInstance.UserData.researches, _tbotInstance.UserData.serverData, tempCelestial.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.allianceClass);
-									if (optimalSpeed == 0) {
-										_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Unable to calculate a valid optimal speed: {(int) Math.Round(optimalSpeed * 10, 0)}%");
-
-									} else {
-										_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Calculated optimal speed: {(int) Math.Round(optimalSpeed * 10, 0)}%");
-										speed = optimalSpeed;
-									}
-								}
-								if (speed == 0) {
-									if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "FleetSpeed") && _tbotInstance.InstanceSettings.AutoFarm.FleetSpeed > 0) {
-										speed = (int) _tbotInstance.InstanceSettings.AutoFarm.FleetSpeed / 10;
-										if (!_calculationService.GetValidSpeedsForClass(_tbotInstance.UserData.userInfo.Class).Any(s => s == speed)) {
-											_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Invalid FleetSpeed, falling back to default 100%.");
-											speed = Speeds.HundredPercent;
-										}
-									} else {
-										speed = Speeds.HundredPercent;
-									}
-								}
-								FleetPrediction prediction = _calculationService.CalcFleetPrediction(tempCelestial.Coordinate, target.Celestial.Coordinate, attackingShips, Missions.Attack, speed, _tbotInstance.UserData.researches, _tbotInstance.UserData.serverData, tempCelestial.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.allianceClass);
-
-								if (
-									(
-										!SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "MaxFlightTime") ||
-										(long) _tbotInstance.InstanceSettings.AutoFarm.MaxFlightTime == 0 ||
-										prediction.Time <= (long) _tbotInstance.InstanceSettings.AutoFarm.MaxFlightTime
-									) &&
-									prediction.Fuel <= tempCelestial.Resources.Deuterium
-								) {
-									fromCelestial = tempCelestial;
-									break;
-								}
-							}
-						}
-
-						if (fromCelestial == null) {
-							_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"No origin celestial available near destination {target.Celestial.ToString()} with enough cargo ships.");
-							foreach (var closest in closestCelestials) {
-								tempCelestial = closest;
-								tempCelestial = await _tbotOgameBridge.UpdatePlanet(tempCelestial, UpdateTypes.Ships);
-								tempCelestial = await _tbotOgameBridge.UpdatePlanet(tempCelestial, UpdateTypes.Resources);
-								tempCelestial = await _tbotOgameBridge.UpdatePlanet(tempCelestial, UpdateTypes.LFBonuses);
-								speed = 0;
-								if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "FleetSpeed") && _tbotInstance.InstanceSettings.AutoFarm.FleetSpeed > 0) {
-									speed = (int) _tbotInstance.InstanceSettings.AutoFarm.FleetSpeed / 10;
-									if (!_calculationService.GetValidSpeedsForClass(_tbotInstance.UserData.userInfo.Class).Any(s => s == speed)) {
-										_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Invalid FleetSpeed, falling back to default 100%.");
-										speed = Speeds.HundredPercent;
-									}
-								} else {
-									speed = 0;
-									if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "MinLootFuelRatio") && _tbotInstance.InstanceSettings.AutoFarm.MinLootFuelRatio != 0) {
-										long maxFlightTime = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "MaxFlightTime") ? (long) _tbotInstance.InstanceSettings.AutoFarm.MaxFlightTime : 86400;
-										var optimalSpeed = _calculationService.CalcOptimalFarmSpeed(tempCelestial.Coordinate, target.Celestial.Coordinate, attackingShips, target.Report.Loot(_tbotInstance.UserData.userInfo.Class), lootFuelRatio, maxFlightTime, _tbotInstance.UserData.researches, _tbotInstance.UserData.serverData, tempCelestial.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.allianceClass);
-										if (optimalSpeed == 0) {
-											_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Unable to calculate a valid optimal speed: {(int) Math.Round(optimalSpeed * 10, 0)}%");
-
-										} else {
-											_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Calculated optimal speed: {(int) Math.Round(optimalSpeed * 10, 0)}%");
-											speed = optimalSpeed;
-										}
-									}
-									if (speed == 0) {
-										if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "FleetSpeed") && _tbotInstance.InstanceSettings.AutoFarm.FleetSpeed > 0) {
-											speed = (int) _tbotInstance.InstanceSettings.AutoFarm.FleetSpeed / 10;
-											if (!_calculationService.GetValidSpeedsForClass(_tbotInstance.UserData.userInfo.Class).Any(s => s == speed)) {
-												_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Invalid FleetSpeed, falling back to default 100%.");
-												speed = Speeds.HundredPercent;
-											}
-										} else {
-											speed = Speeds.HundredPercent;
-										}
-									}
-								}
-								FleetPrediction prediction = _calculationService.CalcFleetPrediction(tempCelestial.Coordinate, target.Celestial.Coordinate, attackingShips, Missions.Attack, speed, _tbotInstance.UserData.researches, _tbotInstance.UserData.serverData, tempCelestial.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.allianceClass);
-
-								if (
-									tempCelestial.Ships.GetAmount(cargoShip) < numCargo + (long) _tbotInstance.InstanceSettings.AutoFarm.MinCargosToKeep &&
-									tempCelestial.Resources.Deuterium >= prediction.Fuel &&
-									(
-										!SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "MaxFlightTime") ||
-										(long) _tbotInstance.InstanceSettings.AutoFarm.MaxFlightTime == 0 ||
-										prediction.Time <= (long) _tbotInstance.InstanceSettings.AutoFarm.MaxFlightTime
-									)
-								) {
-									if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "BuildCargos") && _tbotInstance.InstanceSettings.AutoFarm.BuildCargos == true) {
-										if (_tbotInstance.UserData.isSleeping) {
-											_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Skipping {tempCelestial.ToString()}: sleep mode active, not building {cargoShip.ToString()}.");
-											continue;
-										}
-
-										tempCelestial = await _tbotOgameBridge.UpdatePlanet(tempCelestial, UpdateTypes.Constructions);
-										if (tempCelestial.Constructions.BuildingID == (int) Buildables.Shipyard || tempCelestial.Constructions.BuildingID == (int) Buildables.NaniteFactory) {
-											Buildables buildingInProgress = (Buildables) tempCelestial.Constructions.BuildingID;
-											_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Skipping {tempCelestial.ToString()}: {buildingInProgress.ToString()} is upgrading.");
-											continue;
-										}
-
-										tempCelestial = await _tbotOgameBridge.UpdatePlanet(tempCelestial, UpdateTypes.Productions);
-										if (tempCelestial.Productions.Any()) {
-											_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Skipping {tempCelestial.ToString()}: a production is already in progress.");
-											continue;
-										}
-
-										var neededCargos = numCargo + (long) _tbotInstance.InstanceSettings.AutoFarm.MinCargosToKeep - tempCelestial.Ships.GetAmount(cargoShip);
-										var cost = _calculationService.CalcPrice(cargoShip, (int) neededCargos);
-										if (tempCelestial.Resources.IsEnoughFor(cost)) {
-											_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"{tempCelestial.ToString()}: Building {neededCargos}x{cargoShip.ToString()}");
-										} else {
-											var buildableCargos = _calculationService.CalcMaxBuildableNumber(cargoShip, tempCelestial.Resources);
-											_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"{tempCelestial.ToString()}: Not enough resources to build {neededCargos}x{cargoShip.ToString()}. {buildableCargos.ToString()} will be built instead.");
-											neededCargos = buildableCargos;
-										}
-
-										try {
-											await _ogameService.BuildShips(tempCelestial, cargoShip, neededCargos);
-											tempCelestial = await _tbotOgameBridge.UpdatePlanet(tempCelestial, UpdateTypes.Facilities);
-											int interval = (int) (_calculationService.CalcProductionTime(cargoShip, (int) neededCargos, _tbotInstance.UserData.serverData, tempCelestial.Facilities) * 1000 + RandomizeHelper.CalcRandomInterval(IntervalType.AFewSeconds));
-											_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Production succesfully started. Waiting {TimeSpan.FromMilliseconds(interval)} for build order to finish...");
-											await Task.Delay(interval, _ct);
-										} catch {
-											_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, "Unable to start ship production.");
-										}
-									}
-
-									if (tempCelestial.Ships.GetAmount(cargoShip) - (long) _tbotInstance.InstanceSettings.AutoFarm.MinCargosToKeep < (long) _tbotInstance.InstanceSettings.AutoFarm.MinCargosToSend) {
-										_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Insufficient {cargoShip.ToString()} on {tempCelestial.Coordinate}, require {numCargo + (long) _tbotInstance.InstanceSettings.AutoFarm.MinCargosToKeep} {cargoShip.ToString()}.");
-										continue;
-									}
-
-									numCargo = tempCelestial.Ships.GetAmount(cargoShip) - (long) _tbotInstance.InstanceSettings.AutoFarm.MinCargosToKeep;
-									fromCelestial = tempCelestial;
-									break;
-								}
-							}
-						}
-
-						if (fromCelestial == null) {
-							_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Unable to attack {target.Celestial.Coordinate}. No suitable origin celestial available near the destination.");
-							continue;
-						}
-
-						// The report backing this target can be many minutes old by the time the loop reaches it, so a fresh galaxy scan decides: an active or inconclusive recheck aborts the attack.
-						var targetCoord = target.Celestial.Coordinate;
-						var isInactive = await _universeViewChecker.IsStillInactiveLive(targetCoord, (target.Celestial as Planet)?.Player?.ID);
-						if (isInactive != true) {
-							_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Aborting attack on {targetCoord}: {(isInactive == false ? "player is ACTIVE per live recheck" : "live recheck was inconclusive")} (report is stale).");
-							_tbotInstance.UserData.farmTargets.Remove(target);
-							continue;
-						}
-
-						// The live recheck only covers the player's activity, not defenses, so the report age is capped at MaxReportAgeMinutesForAttack (default 120) and a stale one is requeued for a fresh probe.
-						int maxReportAgeMinutesForAttack = SettingsService.GetSetting(_tbotInstance.InstanceSettings.AutoFarm, "MaxReportAgeMinutesForAttack", 120);
-						var dispatchNow = await _tbotOgameBridge.GetDateTime();
-						var reportAge = dispatchNow - target.Report.Date;
-						if (reportAge.TotalMinutes > maxReportAgeMinutesForAttack) {
-							_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-								$"Aborting attack on {targetCoord}: espionage report is {reportAge.TotalMinutes:F0}min old (max {maxReportAgeMinutesForAttack}min) - defenses may have changed since. Requesting a fresh probe.");
-							target.State = FarmState.ProbesPending;
-							target.Report = null;
-							continue;
-						}
-
-						bool isUsingProbesForDefenceCheck = cargoShip == Buildables.EspionageProbe && _tbotInstance.UserData.serverData.ProbeCargo == 1;
-						// The combat ships from the simulation are kept in their own variable, because the cargo retry loop rebuilds attackingShips and would drop them, sending pure cargo against a defended planet.
-						Ships combatShipsNeeded = new();
-						if (!target.Report.IsDefenceless(isUsingProbesForDefenceCheck)) {
-							if (!TryGetAcceptableCombatFleet(target.Report, fromCelestial.Ships, out Ships combatShips, out _, out _)) {
-								_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Skipping defended target {target.Celestial.Coordinate}: no acceptable combat fleet available at {fromCelestial}.");
-								continue;
-							}
-							foreach (var type in GetAllowedFarmCombatShips()) {
-								long qty = combatShips.GetAmount(type);
-								if (qty > 0) {
-									attackingShips = attackingShips.Add(type, qty);
-									combatShipsNeeded = combatShipsNeeded.Add(type, qty);
-								}
-							}
-						}
-
-						// Ships has no Add(Ships) overload, so this local re-merges the combat ships each time the retry loop rebuilds attackingShips.
-						Ships MergeCombatShips(Ships s) {
-							foreach (var type in GetAllowedFarmCombatShips()) {
-								long qty = combatShipsNeeded.GetAmount(type);
-								if (qty > 0) s = s.Add(type, qty);
-							}
-							return s;
-						}
-
-						_tbotInstance.UserData.slots = await _tbotOgameBridge.UpdateSlots();
-						_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
-						freeSlots = _tbotInstance.UserData.slots.Free;
-						var slotBudget = GetCurrentSlotBudget(cargoShip);
-						if (MaxSlots > 0 && slotBudget.AvailableSlots > 0) {
-							Buildables originalCargoShip = cargoShip;
-							var allowedCargoTypes = GetAllowedFarmCargoShips();
-							if (!allowedCargoTypes.Contains(cargoShip))
-								allowedCargoTypes.Insert(0, cargoShip);
-
-							bool dispatched = false;
-							bool stopAttacking = false;
-							// Best capacity found across the cargo types tried, used as a last-resort partial attack instead of skipping the target when no type covers the full loot.
-							Buildables bestPartialCargo = Buildables.Null;
-							long bestPartialNumCargo = 0;
-							long bestPartialCapacity = 0;
-							foreach (var altCargo in allowedCargoTypes) {
-								cargoShip = altCargo;
-								cargoBonus = tempCelestial.LFBonuses?.GetShipCargoBonus(cargoShip) ?? 0;
-								numCargo = _calculationService.CalcShipNumberForPayload(loot, cargoShip, _tbotInstance.UserData.researches.HyperspaceTechnology, _tbotInstance.UserData.serverData, cargoBonus, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
-								if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "CargoSurplusPercentage") && (double) _tbotInstance.InstanceSettings.AutoFarm.CargoSurplusPercentage > 0) {
-									numCargo = (long) Math.Round(numCargo + (numCargo / 100 * (double) _tbotInstance.InstanceSettings.AutoFarm.CargoSurplusPercentage), 0);
-								}
-								attackingShips = MergeCombatShips(new Ships().Add(cargoShip, numCargo));
-								fromCelestial = await _tbotOgameBridge.UpdatePlanet(fromCelestial, UpdateTypes.Ships);
-								// Pathfinder can be both combat and cargo ship, so availability must count only the ships left after the combat reservation.
-								var availableShips = fromCelestial.Ships.GetAmount(cargoShip) - combatShipsNeeded.GetAmount(cargoShip) - (long) _tbotInstance.InstanceSettings.AutoFarm.MinCargosToKeep;
-								if (availableShips <= 0) {
-									if (altCargo != originalCargoShip)
-										_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"No {altCargo} on {fromCelestial.ToString()}, trying next cargo type.");
-									continue;
-								}
-								if (availableShips < numCargo) {
-									_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Only {availableShips} {cargoShip.ToString()} available (needed {numCargo}). Adjusting fleet size.");
-									numCargo = availableShips;
-									attackingShips = MergeCombatShips(new Ships().Add(cargoShip, numCargo));
-
-									var cargoCapacity = _calculationService.CalcFleetCapacity(
-										attackingShips, _tbotInstance.UserData.serverData, _tbotInstance.UserData.researches.HyperspaceTechnology,
-										fromCelestial.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
-									var totalLoot = target.Report.Loot(_tbotInstance.UserData.userInfo.Class).TotalResources;
-
-									if (cargoCapacity < totalLoot) {
-										_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm,
-											$"Insufficient cargo space: {numCargo} {cargoShip.ToString()} can carry {cargoCapacity:N0} but need {totalLoot:N0}. Trying next cargo type.");
-										if (cargoCapacity > bestPartialCapacity) {
-											bestPartialCapacity = cargoCapacity;
-											bestPartialCargo = cargoShip;
-											bestPartialNumCargo = numCargo;
-										}
-										continue;
-									}
-								}
-
-								_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Attacking {target.ToString()} from {fromCelestial} with {numCargo} {cargoShip.ToString()}.");
-								Ships ships = new();
-								fromCelestial = await _tbotOgameBridge.UpdatePlanet(fromCelestial, UpdateTypes.LFBonuses);
-
-								speed = 0;
-								if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "MinLootFuelRatio") && _tbotInstance.InstanceSettings.AutoFarm.MinLootFuelRatio != 0) {
-									long maxFlightTime = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "MaxFlightTime") ? (long) _tbotInstance.InstanceSettings.AutoFarm.MaxFlightTime : 86400;
-									var optimalSpeed = _calculationService.CalcOptimalFarmSpeed(fromCelestial.Coordinate, target.Celestial.Coordinate, attackingShips, target.Report.Loot(_tbotInstance.UserData.userInfo.Class), lootFuelRatio, maxFlightTime, _tbotInstance.UserData.researches, _tbotInstance.UserData.serverData, fromCelestial.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.allianceClass);
-									if (optimalSpeed == 0) {
-										_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Unable to calculate a valid optimal speed: {(int) Math.Round(optimalSpeed * 10, 0)}%");
-
-									} else {
-										_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Calculated optimal speed: {(int) Math.Round(optimalSpeed * 10, 0)}%");
-										speed = optimalSpeed;
-									}
-								}
-								if (speed == 0) {
-									if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "FleetSpeed") && _tbotInstance.InstanceSettings.AutoFarm.FleetSpeed > 0) {
-										speed = (int) _tbotInstance.InstanceSettings.AutoFarm.FleetSpeed / 10;
-										if (!_calculationService.GetValidSpeedsForClass(_tbotInstance.UserData.userInfo.Class).Any(s => s == speed)) {
-											_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Invalid FleetSpeed, falling back to default 100%.");
-											speed = Speeds.HundredPercent;
-										}
-									} else {
-										speed = Speeds.HundredPercent;
-									}
-								}
-
-								var fleetId = await _fleetScheduler.SendFleet(fromCelestial, attackingShips, target.Celestial.Coordinate, Missions.Attack, speed);
-
-								if (fleetId > (int) SendFleetCode.GenericError) {
-									freeSlots--;
-									dispatched = true;
-
-									_pendingCombatReports[fleetId] = target.Celestial.Coordinate;
-									_successfulTargets.RecordAttack(target.Celestial.Coordinate, loot);
-									string attackedPlayerName = (target.Celestial as Planet)?.Player?.Name;
-									if (_farmTargetCache != null)
-										await _farmTargetCache.RecordAttack(target.Celestial.Coordinate, attackedPlayerName, loot.Metal, loot.Crystal, loot.Deuterium, DateTime.UtcNow);
-									_tbotInstance.UserData.farmTargets.Remove(target);
-									target.State = FarmState.AttackSent;
-									target.ConsumedReportId = target.Report?.ID > 0 ? target.Report.ID : target.ConsumedReportId;
-									if (target.Report?.ID > 0) {
-										try {
-											await _ogameService.DeleteReport(target.Report.ID);
-										} catch (Exception e) {
-											_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Unable to delete consumed espionage report {target.Report.ID}: {e.Message}");
-										}
-									}
-									_tbotInstance.UserData.farmTargets.Add(target);
-									if (!_stateStore.RecordAttack(target, loot, DateTime.UtcNow, fromCelestial.Coordinate, Missions.Attack.ToString()))
-										_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm,
-											$"Attack sent to {target.Celestial.Coordinate}, but it could not be recorded in the AutoFarm database.");
-									PersistTargets();
-									// Adaptive throttling delay between fleet sends
-									if (!_ct.IsCancellationRequested)
-										await Task.Delay(throttlingDelayMs, _ct);
-									break;
-								} else if (fleetId == (int) SendFleetCode.AfterSleepTime) {
-									stop = true;
-									return;
-								} else if (fleetId == (int) SendFleetCode.NotEnoughSlots) {
-									_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm,
-										"Another worker took the last available slot; keeping the attack pending for the next cycle.");
-									stopAttacking = true;
-									break;
-								} else {
-									_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm,
-										$"Attack dispatch failed for {target.Celestial.Coordinate}; trying next cargo type.");
-								}
-							}
-
-							if (!dispatched && !stopAttacking && bestPartialCargo != Buildables.Null && bestPartialNumCargo > 0) {
-								cargoShip = bestPartialCargo;
-								numCargo = bestPartialNumCargo;
-								attackingShips = MergeCombatShips(new Ships().Add(cargoShip, numCargo));
-								fromCelestial = await _tbotOgameBridge.UpdatePlanet(fromCelestial, UpdateTypes.LFBonuses);
-
-								var totalLoot = target.Report.Loot(_tbotInstance.UserData.userInfo.Class).TotalResources;
-								_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-									$"No cargo type can carry the full loot ({totalLoot:N0}) for {target.Celestial.Coordinate}; sending a partial attack with {numCargo} {cargoShip.ToString()} ({bestPartialCapacity:N0} capacity) instead of skipping.");
-
-								decimal partialSpeed = 0;
-								if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "FleetSpeed") && _tbotInstance.InstanceSettings.AutoFarm.FleetSpeed > 0) {
-									partialSpeed = (int) _tbotInstance.InstanceSettings.AutoFarm.FleetSpeed / 10;
-									if (!_calculationService.GetValidSpeedsForClass(_tbotInstance.UserData.userInfo.Class).Any(s => s == partialSpeed))
-										partialSpeed = Speeds.HundredPercent;
-								} else {
-									partialSpeed = Speeds.HundredPercent;
-								}
-
-								var partialFleetId = await _fleetScheduler.SendFleet(fromCelestial, attackingShips, target.Celestial.Coordinate, Missions.Attack, partialSpeed);
-								if (partialFleetId > (int) SendFleetCode.GenericError) {
-									freeSlots--;
-									dispatched = true;
-
-									_pendingCombatReports[partialFleetId] = target.Celestial.Coordinate;
-									_successfulTargets.RecordAttack(target.Celestial.Coordinate, loot);
-									string attackedPlayerName = (target.Celestial as Planet)?.Player?.Name;
-									if (_farmTargetCache != null)
-										await _farmTargetCache.RecordAttack(target.Celestial.Coordinate, attackedPlayerName, loot.Metal, loot.Crystal, loot.Deuterium, DateTime.UtcNow);
-									_tbotInstance.UserData.farmTargets.Remove(target);
-									target.State = FarmState.AttackSent;
-									target.ConsumedReportId = target.Report?.ID > 0 ? target.Report.ID : target.ConsumedReportId;
-									if (target.Report?.ID > 0) {
-										try {
-											await _ogameService.DeleteReport(target.Report.ID);
-										} catch (Exception e) {
-											_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Unable to delete consumed espionage report {target.Report.ID}: {e.Message}");
-										}
-									}
-									_tbotInstance.UserData.farmTargets.Add(target);
-									if (!_stateStore.RecordAttack(target, loot, DateTime.UtcNow, fromCelestial.Coordinate, Missions.Attack.ToString()))
-										_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm,
-											$"Attack sent to {target.Celestial.Coordinate}, but it could not be recorded in the AutoFarm database.");
-									PersistTargets();
-									// Adaptive throttling delay between fleet sends
-									if (!_ct.IsCancellationRequested)
-										await Task.Delay(throttlingDelayMs, _ct);
-								} else if (partialFleetId == (int) SendFleetCode.AfterSleepTime) {
-									stop = true;
-									return;
-								} else if (partialFleetId == (int) SendFleetCode.NotEnoughSlots) {
-									_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm,
-										"Another worker took the last available slot; keeping the attack pending for the next cycle.");
-									stopAttacking = true;
-								} else {
-									_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm,
-										$"Partial attack dispatch failed for {target.Celestial.Coordinate}.");
-								}
-							}
-
-							if (!dispatched) {
-								if (stopAttacking)
-									break;
-								_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"No cargo type with available ships for target {target.Celestial.Coordinate}. Skipping target.");
-								continue;
-							}
-						} else {
-							// Logs the freeSlots the decision was based on; re-reading UserData.slots.Free here could show a different number, since other workers update it concurrently.
-							_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
-								$"AutoFarm attack budget exhausted: {freeSlots} slots free (global), {slotBudget.AvailableSlots} AutoFarm slots available, {slotBudget.OwnedSlots}/{slotBudget.MaxSlots} AutoFarm slots used.");
-							break;
+						if (await RunAttackRound(slotsToLeaveFree) == AttackDispatchResult.StopWorker) {
+							stop = true;
+							return;
 						}
 					}
 				}
@@ -2395,7 +206,7 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 				_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Stacktrace: {e.StackTrace}");
 			} finally {
 				PersistTargets();
-				if (stopAfterFullScan && finishedFullScan) {
+				if (stopAfterFullScan && scan.FinishedFullScan) {
 					stop = true;
 				}
 
@@ -2404,12 +215,21 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 				}
 
 				_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Attacked targets: {_tbotInstance.UserData.farmTargets.Where(t => t.State == FarmState.AttackSent).Count()}");
-				_tbotInstance.UserData.farmTargets.RemoveAll(t => t.State == FarmState.ProbesSent);
-				// Undispatched AttackPending targets are discarded at the end of the cycle, so probing doesn't pile up on an ever-growing backlog; the next cycle re-discovers them.
-				int leftoverPending = _tbotInstance.UserData.farmTargets.Count(t => t.State == FarmState.AttackPending);
+				// Without the wait, targets whose probes are still out are kept for the next cycle's report read; without ProbeRetry nothing would ever clean them up.
+				if (waitedForProbes || _tbotInstance.InstanceSettings.AutoFarm.ProbeRetry == null)
+					_tbotInstance.UserData.farmTargets.RemoveAll(t => t.State == FarmState.ProbesSent);
+				// Undispatched AttackPending targets stay for the next cycle, but their report will be old by then and the defenses may have changed, so they are spied again before any attack.
+				// Targets that came from a cached estimate (FastFarmMode) have no report to age: they stay AttackPending and are attacked at the start of the next cycle.
+				int leftoverPending = _tbotInstance.UserData.farmTargets.Count(t => t.State == FarmState.AttackPending && !(t.Report?.IsEstimate ?? false));
 				if (leftoverPending > 0) {
-					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Discarding {leftoverPending} undispatched pending attack(s) at end of cycle.");
-					_tbotInstance.UserData.farmTargets.RemoveAll(t => t.State == FarmState.AttackPending);
+					_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"{leftoverPending} undispatched pending attack(s) kept for the next cycle; they will be spied again first.");
+					foreach (var leftover in _tbotInstance.UserData.farmTargets.Where(t => t.State == FarmState.AttackPending && !(t.Report?.IsEstimate ?? false)).ToList()) {
+						// The old report is spent, so it cannot be picked up again from the inbox as if it were fresh.
+						leftover.ConsumedReportId = leftover.Report?.ID > 0 ? leftover.Report.ID : leftover.ConsumedReportId;
+						leftover.Report = null;
+						leftover.State = FarmState.ProbesPending;
+						leftover.RespyBeforeAttack = true;
+					}
 				}
 				PersistTargets();
 				if (!_tbotInstance.UserData.isSleeping) {
@@ -2424,6 +244,10 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 							(int) _tbotInstance.InstanceSettings.AutoFarm.CheckIntervalMax);
 						if (interval <= 0)
 							interval = RandomizeHelper.CalcRandomInterval(IntervalType.SomeSeconds);
+						// CheckIntervalMin/Max is the rest after the attack slots are filled; while probes are still out, the next cycle comes when they are back.
+						long? fillRetry = GetFillRetryIntervalMs();
+						if (fillRetry.HasValue && fillRetry.Value < interval)
+							interval = fillRetry.Value;
 						var newTime = time.AddMilliseconds(interval);
 						ChangeWorkerPeriod(interval);
 						_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm,
@@ -2452,6 +276,7 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 			foreach (var summary in summaryReports) {
 				if (summary == null || summary.Type == EspionageReportType.Action)
 					continue;
+				ManualActivity.DetectManualActivityReport(summary);
 
 				try {
 					var report = await _ogameService.GetEspionageReport(summary.ID);
@@ -2463,11 +288,15 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 					if (_stateStore.HasConsumedReport(report.ID)) {
 						_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm,
 							$"Ignoring consumed espionage report {report.ID} for {report.Coordinate}.");
-						await _ogameService.DeleteReport(report.ID);
+						await DeleteReportUnlessDefended(report);
 						continue;
 					}
-					if (DateTime.Compare(report.Date.AddMinutes((double) _tbotInstance.InstanceSettings.AutoFarm.KeepReportFor), await _tbotOgameBridge.GetDateTime()) < 0) {
-						await _ogameService.DeleteReport(report.ID);
+					if (AutoFarmCooldownPolicy.IsExpired(report.Date, await _tbotOgameBridge.GetDateTime(), GetReportCooldown())) {
+						await DeleteReportUnlessDefended(report);
+						continue;
+					}
+
+					if (!IsWithinScanRange(report.Coordinate)) {
 						continue;
 					}
 
@@ -2493,7 +322,7 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 						if (!AutoFarmAttackPolicy.CanProcessReport(target, report)) {
 							_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm,
 								$"Ignoring already consumed or still active espionage report {report.ID} for {report.Coordinate}.");
-							await _ogameService.DeleteReport(report.ID);
+							await DeleteReportUnlessDefended(report);
 							continue;
 						}
 
@@ -2501,14 +330,14 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 							// The report is actually deleted here; without it, classified reports piled up in the in-game inbox forever.
 							_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm,
 								$"Report {report.ID} for {report.Coordinate} already classified as {target.State} in a previous cycle (nothing new to act on) - deleting duplicate copy.");
-							await _ogameService.DeleteReport(report.ID);
+							await DeleteReportUnlessDefended(report);
 							continue;
 						}
 
 						var newFarmTarget = target;
 
 						if (target.Report != null && DateTime.Compare(report.Date, target.Report.Date) < 0) {
-							await _ogameService.DeleteReport(report.ID);
+							await DeleteReportUnlessDefended(report);
 							continue;
 						}
 
@@ -2520,8 +349,16 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 						newFarmTarget.ProbeRetryCount = 0;
 						newFarmTarget.LastProbeSentAt = null;
 						await CacheUpsertFromReport(report);
+						// Anti-Bashing: the target may already be in the list from before the player retaliated.
+						var (reportPlayerId, reportPlayerName) = GetPlayerOf(target.Celestial);
+						if (_playersDatabase != null && _playersDatabase.IsBlacklisted(reportPlayerId, string.IsNullOrEmpty(reportPlayerName) ? report.Username : reportPlayerName)) {
+							newFarmTarget.State = FarmState.NotSuitable;
+							_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Target {report.Coordinate} not suitable - player {report.Username} retaliated against us before (Anti-Bashing).");
+							await DeleteReportUnlessDefended(report);
+							continue;
+						}
 						// Use shared MinimumResources from FarmTargetCache (persisted, applies to both FastFarm and AutoFarm)
-						long minimumResources = _farmTargetCache?.MinimumResources ?? 1000000L;
+						long minimumResources = GetPerTargetMinimumResources();
 						var loot = report.Loot(_tbotInstance.UserData.userInfo.Class);
 						if (_tbotInstance.InstanceSettings.AutoFarm.PreferedResource == "Metal" && loot.Metal > minimumResources
 							|| _tbotInstance.InstanceSettings.AutoFarm.PreferedResource == "Crystal" && loot.Crystal > minimumResources
@@ -2531,7 +368,9 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 								if (target.State == FarmState.ProbesRequired)
 									newFarmTarget.State = FarmState.FailedProbesRequired;
 								else if (target.State == FarmState.FailedProbesRequired)
-									newFarmTarget.State = FarmState.NotSuitable;
+									newFarmTarget.State = IsDefenseProbeEnabled() ? FarmState.ProbesExhausted : FarmState.NotSuitable;
+								else if (target.State == FarmState.ProbesExhausted)
+									newFarmTarget.State = FarmState.ProbesExhausted;
 								else
 									newFarmTarget.State = FarmState.ProbesRequired;
 
@@ -2584,7 +423,7 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 						// NotSuitable is terminal, so the report is deleted now; ProbesRequired/FailedProbesRequired are kept because they still expect a follow-up probe.
 						if (newFarmTarget.State == FarmState.NotSuitable && report.ID > 0) {
 							try {
-								await _ogameService.DeleteReport(report.ID);
+								await DeleteReportUnlessDefended(report);
 							} catch (Exception e) {
 								_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Unable to delete non-suitable espionage report {report.ID}: {e.Message}");
 							}
@@ -2610,7 +449,7 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 								if (!AutoFarmAttackPolicy.CanProcessReport(target, report)) {
 									_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm,
 										$"Ignoring already consumed or still active espionage report {report.ID} for {report.Coordinate}.");
-									await _ogameService.DeleteReport(report.ID);
+									await DeleteReportUnlessDefended(report);
 									continue;
 								}
 
@@ -2618,7 +457,7 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 									// Same as the branch above: the ProcessAllReports path never called DeleteReport, so reports piled up in-game.
 									_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm,
 										$"Report {report.ID} for {report.Coordinate} already classified as {target.State} in a previous cycle (nothing new to act on) - deleting duplicate copy.");
-									await _ogameService.DeleteReport(report.ID);
+									await DeleteReportUnlessDefended(report);
 									continue;
 								}
 
@@ -2632,7 +471,7 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 								newFarmTarget.LastProbeSentAt = null;
 								await CacheUpsertFromReport(report);
 								// Use shared MinimumResources from FarmTargetCache (persisted, applies to both FastFarm and AutoFarm)
-								long minimumResources = _farmTargetCache?.MinimumResources ?? 1000000L;
+								long minimumResources = GetPerTargetMinimumResources();
 								if (report.Loot(_tbotInstance.UserData.userInfo.Class).TotalResources > minimumResources) {
 									if (report.HasFleetInformation && report.HasDefensesInformation) {
 										if (report.IsDefenceless(isUsingProbes)) {
@@ -2679,7 +518,7 @@ _tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"[GLOBAL SPACING] T
 								// NotSuitable is terminal here too, so the report is deleted.
 								if (newFarmTarget.State == FarmState.NotSuitable && report.ID > 0) {
 									try {
-										await _ogameService.DeleteReport(report.ID);
+										await DeleteReportUnlessDefended(report);
 									} catch (Exception e) {
 										_tbotInstance.log(LogLevel.Debug, LogSender.AutoFarm, $"Unable to delete non-suitable espionage report {report.ID}: {e.Message}");
 									}

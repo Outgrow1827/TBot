@@ -27,6 +27,11 @@ namespace Tbot.Workers {
 
 		private readonly Dictionary<string, DiscoveryCursorState> _originCursors = new();
 
+		// Counts runs; the origin list starts one place later each run.
+		private int _originTurn;
+
+		private TBotDataCache _discoveryCache;
+
 		private sealed class DiscoveryRunContext {
 			public int FleetsToSend;
 			public bool Stop;
@@ -129,7 +134,11 @@ namespace Tbot.Workers {
 			if (celestials == null || celestials.Count == 0) return result;
 
 			var originsCfg = _tbotInstance?.InstanceSettings?.AutoDiscovery?.Origin;
-			if (originsCfg == null) return result;
+			if (originsCfg == null || originsCfg.Length == 0) {
+				// No origin configured: any planet may send, richest first. Moons are left out.
+				var cached = _tbotInstance.UserData.celestials;
+				return AutoDiscoveryOriginPolicy.RichestPlanetsFirst(cached != null && cached.Count > 0 ? cached : celestials);
+			}
 
 			foreach (var o in originsCfg) {
 				int galaxy = Convert.ToInt32(o.Galaxy);
@@ -177,9 +186,50 @@ namespace Tbot.Workers {
 			return cursor;
 		}
 
+		// The counter belongs to the account, but the game only prints it on the lifeform research page of a planet that has a lifeform.
+		// A colony without one answers with a page that has no numbers, so the other planets are tried and the one that answers is remembered.
+		private long? _artifactsCounterSourceId;
+
+		private async Task<ArtifactsInfo> ReadArtifactsCounter(Celestial origin) {
+			var candidates = new List<Celestial>();
+			var remembered = _tbotInstance.UserData.celestials?.FirstOrDefault(c => c.ID == _artifactsCounterSourceId);
+			if (remembered != null)
+				candidates.Add(remembered);
+			candidates.Add(origin);
+			if (_tbotInstance.UserData.celestials != null)
+				candidates.AddRange(_tbotInstance.UserData.celestials.Where(c => c.Coordinate?.Type == Celestials.Planet));
+
+			Exception first = null;
+			foreach (var candidate in candidates.GroupBy(c => c.ID).Select(g => g.First())) {
+				try {
+					var artifacts = await _ogameService.GetArtifacts(candidate);
+					_artifactsCounterSourceId = candidate.ID;
+					return artifacts;
+				} catch (Exception e) {
+					first ??= e;
+				}
+			}
+			throw first ?? new InvalidOperationException("no planet available to read the artifacts counter");
+		}
+
+		private const int MaxSystemReadsPerOrigin = 5;
+
+		// Steps from the origin's own system to the first system that is not known to be cooling down (unknown systems count as open).
+		private int NearestEligibleSteps(Celestial origin) {
+			int maxSystem = _tbotInstance.UserData.serverData.Systems;
+			var walker = new DiscoveryCursorState(origin.Coordinate.System);
+			walker.Normalize(origin.Coordinate.System, maxSystem);
+			DateTime utcNow = DateTime.UtcNow;
+			for (int step = 0; step < maxSystem; step++, walker.SkipSystem(walker.System, maxSystem)) {
+				var next = _discoveryCache.GetSystemNextEligibleUtc(origin.Coordinate.Galaxy, walker.System);
+				if (!next.HasValue || next.Value <= utcNow)
+					return step;
+			}
+			return maxSystem;
+		}
+
 		private async Task<int> ProcessOneSystemForOrigin(
 			Celestial origin,
-			DiscoveryCursorState cursor,
 			int discoveries,
 			DiscoveryRunContext ctx) {
 
@@ -193,7 +243,7 @@ namespace Tbot.Workers {
 				long resumeBelowPercent = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoDiscovery, "ArtifactsStorageResumeBelowPercent") ?
 					(long) _tbotInstance.InstanceSettings.AutoDiscovery.ArtifactsStorageResumeBelowPercent : 80;
 				try {
-					var artifacts = await _ogameService.GetArtifacts(origin);
+					var artifacts = await ReadArtifactsCounter(origin);
 					long stopAt = artifacts.Max * stopAtPercent / 100;
 					long resumeBelow = artifacts.Max * resumeBelowPercent / 100;
 					var artifactStorageStore = GetArtifactStorageStore(origin);
@@ -226,88 +276,103 @@ namespace Tbot.Workers {
 			}
 
 			DateTime now = await _tbotOgameBridge.GetDateTime();
-			int systemToDo = cursor.System;
+			DateTime utcNow = DateTime.UtcNow;
+			_discoveryCache ??= await TBotDataCache.Load(_tbotInstance.InstanceSettingsPath, _tbotInstance.InstanceAlias);
 			int maxSystem = _tbotInstance.UserData.serverData.Systems;
-			List<Coordinate> availableCoordinates;
-			try {
-				availableCoordinates = await _ogameService.GetPositionsAvailableForDiscoveryFleet(origin, new Coordinate {
-					Galaxy = origin.Coordinate.Galaxy,
-					System = systemToDo,
-					Position = 0,
-					Type = Celestials.Planet
-				});
-			} catch (Exception e) {
-				DoLog(LogLevel.Warning,
-					$"System view failed for {origin.Coordinate.Galaxy}:{systemToDo}; no discovery positions will be probed this cycle: {e.Message}");
-				return discoveries;
-			}
+			bool randomize = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoDiscovery, "RandomizeDestination") && (bool) _tbotInstance.InstanceSettings.AutoDiscovery.RandomizeDestination;
 
-			var availablePositions = new HashSet<int>(
-				(availableCoordinates ?? new List<Coordinate>())
-					.Where(c => c != null && c.Galaxy == origin.Coordinate.Galaxy && c.System == systemToDo && c.Position >= 1 && c.Position <= 15)
-					.Select(c => c.Position));
-			var blacklistedPositions = new HashSet<int>();
-			for (int position = cursor.NextPosition; position <= 15; position++) {
-				var positionCoordinate = new Coordinate {
-					Galaxy = origin.Coordinate.Galaxy,
-					System = systemToDo,
-					Position = position,
-					Type = Celestials.Planet
-				};
-				if (IsBlacklistedAndActive(positionCoordinate, now))
-					blacklistedPositions.Add(position);
-			}
-
-			var plannedPositions = DiscoverySystemPlanner.SelectAvailablePositions(
-				availablePositions,
-				cursor.NextPosition,
-				blacklistedPositions,
-				Math.Min(discoveries, ctx.FleetsToSend));
-
-			DoLog(LogLevel.Debug,
-				$"System {origin.Coordinate.Galaxy}:{systemToDo} reports {availablePositions.Count} available discovery positions; planned {plannedPositions.Count}.");
-
-			if (plannedPositions.Count == 0) {
-				cursor.SkipSystem(systemToDo, maxSystem);
-				_cursorStore.Save(OriginKey(origin), cursor);
-				return discoveries;
-			}
-
-			foreach (int pos in plannedPositions) {
+			// Nearest first: every run starts at the origin's own system and widens. A system the database knows to be cooling down costs no request.
+			var walker = new DiscoveryCursorState(origin.Coordinate.System);
+			walker.Normalize(origin.Coordinate.System, maxSystem);
+			int reads = 0;
+			for (int visited = 0; visited < maxSystem; visited++, walker.SkipSystem(walker.System, maxSystem)) {
 				if (discoveries <= 0 || ctx.FleetsToSend <= 0 || ctx.Stop) break;
-				if (_tbotInstance.UserData.slots.Free <= (int)_tbotInstance.InstanceSettings.General.SlotsToLeaveFree) { ctx.Stop = true; break; }
-
-				if (++ctx.GlobalAttempts > ctx.MaxGlobalAttempts) { ctx.Stop = true; break; }
-
-				var dest = new Coordinate {
-					Galaxy = origin.Coordinate.Galaxy,
-					System = systemToDo,
-					Position = pos,
-					Type = Celestials.Planet
-				};
-
-				// Commit before sending so a failed request cannot retry the same position
-				// repeatedly. The system view already filtered unavailable positions.
-				cursor.CommitPosition(systemToDo, pos, maxSystem);
-				_cursorStore.Save(OriginKey(origin), cursor);
-
-				if (IsBlacklistedAndActive(dest, now)) {
-					ctx.Skips++;
+				int systemToDo = walker.System;
+				var nextEligible = _discoveryCache.GetSystemNextEligibleUtc(origin.Coordinate.Galaxy, systemToDo);
+				if (nextEligible.HasValue && nextEligible.Value > utcNow)
 					continue;
+				if (reads >= MaxSystemReadsPerOrigin)
+					break;
+				reads++;
+
+				List<DiscoveryPosition> positions;
+				try {
+					positions = await _ogameService.GetDiscoveryPositions(origin, new Coordinate {
+						Galaxy = origin.Coordinate.Galaxy,
+						System = systemToDo,
+						Position = 0,
+						Type = Celestials.Planet
+					});
+				} catch (Exception e) {
+					DoLog(LogLevel.Warning,
+						$"System view failed for {origin.Coordinate.Galaxy}:{systemToDo}; no discovery positions will be probed this cycle: {e.Message}");
+					return discoveries;
+				}
+				positions = (positions ?? new List<DiscoveryPosition>())
+					.Where(p => p?.Coordinate != null && p.Coordinate.Galaxy == origin.Coordinate.Galaxy && p.Coordinate.System == systemToDo && p.Coordinate.Position >= 1 && p.Coordinate.Position <= 15)
+					.ToList();
+				// A position that cannot be sent yet is kept with at least one second, so only a "can send" position counts as open.
+				_discoveryCache.RecordDiscoveryPositions(origin.Coordinate.Galaxy, systemToDo,
+					positions.Select(p => (p.Coordinate.Position, p.Available ? 0L : Math.Max(1L, p.CooldownSeconds))), utcNow);
+
+				var availablePositions = new HashSet<int>(positions.Where(p => p.Available).Select(p => p.Coordinate.Position));
+				var blacklistedPositions = new HashSet<int>();
+				for (int position = 1; position <= 15; position++) {
+					var positionCoordinate = new Coordinate {
+						Galaxy = origin.Coordinate.Galaxy,
+						System = systemToDo,
+						Position = position,
+						Type = Celestials.Planet
+					};
+					if (IsBlacklistedAndActive(positionCoordinate, now))
+						blacklistedPositions.Add(position);
 				}
 
-				var ok = await _ogameService.SendDiscovery(origin, dest);
-				if (ok) {
-					DoLog(LogLevel.Information, $"Discovery fleet sent to {dest} from {origin}.");
-					discoveries--;
-					ctx.FleetsToSend--;
-				} else {
-					DoLog(LogLevel.Warning, $"Failed to send discovery fleet to {dest} from {origin}.");
-				}
+				var plannedPositions = DiscoverySystemPlanner.SelectAvailablePositions(
+					availablePositions,
+					1,
+					blacklistedPositions,
+					Math.Min(discoveries, ctx.FleetsToSend),
+					randomize ? Random.Shared : null);
 
-				// Keep a failed or sent position out of the next planning pass.
-				UpsertBlacklist(dest, now.AddDays(7));
-				_tbotInstance.UserData.slots = await _tbotOgameBridge.UpdateSlots();
+				DoLog(LogLevel.Debug,
+					$"System {origin.Coordinate.Galaxy}:{systemToDo} reports {availablePositions.Count} available discovery positions; planned {plannedPositions.Count}.");
+
+				if (plannedPositions.Count == 0)
+					continue;
+
+				foreach (int pos in plannedPositions) {
+					if (discoveries <= 0 || ctx.FleetsToSend <= 0 || ctx.Stop) break;
+					if (_tbotInstance.UserData.slots.Free <= (int)_tbotInstance.InstanceSettings.General.SlotsToLeaveFree) { ctx.Stop = true; break; }
+
+					if (++ctx.GlobalAttempts > ctx.MaxGlobalAttempts) { ctx.Stop = true; break; }
+
+					var dest = new Coordinate {
+						Galaxy = origin.Coordinate.Galaxy,
+						System = systemToDo,
+						Position = pos,
+						Type = Celestials.Planet
+					};
+
+					if (IsBlacklistedAndActive(dest, now)) {
+						ctx.Skips++;
+						continue;
+					}
+
+					var ok = await _ogameService.SendDiscovery(origin, dest);
+					if (ok) {
+						DoLog(LogLevel.Information, $"Discovery fleet sent to {dest} from {origin}.");
+						discoveries--;
+						ctx.FleetsToSend--;
+					} else {
+						DoLog(LogLevel.Warning, $"Failed to send discovery fleet to {dest} from {origin}.");
+					}
+
+					// Keep a failed or sent position out of the next planning pass; the next read of the system brings the game's own time.
+					UpsertBlacklist(dest, now.AddDays(7));
+					_discoveryCache.MarkDiscoverySent(origin.Coordinate.Galaxy, systemToDo, pos, utcNow.AddDays(7));
+					_tbotInstance.UserData.slots = await _tbotOgameBridge.UpdateSlots();
+				}
 			}
 
 			return discoveries;
@@ -442,15 +507,25 @@ namespace Tbot.Workers {
 					MaxGlobalAttempts = 600
 				};
 
-				foreach (var origin in origins) {
+				// Each origin walks its own cursor outward from its own system, so its targets are the nearest ones; the origins take turns.
+				_discoveryCache ??= await TBotDataCache.Load(_tbotInstance.InstanceSettingsPath, _tbotInstance.InstanceAlias);
+				// The origin whose nearest open system is closest goes first; origins that tie take turns.
+				var turnOrder = AutoDiscoveryOriginPolicy.OrderByNearest(
+					AutoDiscoveryOriginPolicy.Rotate(origins.Where(o => o?.Coordinate != null).ToList(), _originTurn++), NearestEligibleSteps);
+				int fleetsLeft = ctx.FleetsToSend;
+				for (int i = 0; i < turnOrder.Count; i++) {
 					if (ctx.Stop) break;
-					if (ctx.FleetsToSend <= 0) break;
-					if (origin?.Coordinate == null) continue;
+					if (fleetsLeft <= 0) break;
+					var origin = turnOrder[i];
 
-					var cursor = GetOrInitCursor(origin);
-					DoLog(LogLevel.Information, $"Origin {origin} cursor system={cursor.System}, nextPos={cursor.NextPosition} (discoveries={discoveries})");
+					DoLog(LogLevel.Information, $"Origin {origin}: nearest open system is {NearestEligibleSteps(origin)} steps away (discoveries={discoveries})");
 
-					discoveries = await ProcessOneSystemForOrigin(origin, cursor, discoveries, ctx);
+					// An even share per origin; what one does not send stays for the next ones.
+					int share = AutoDiscoveryOriginPolicy.Share(fleetsLeft, turnOrder.Count - i);
+					ctx.FleetsToSend = share;
+					discoveries = await ProcessOneSystemForOrigin(origin, discoveries, ctx);
+					fleetsLeft -= share - ctx.FleetsToSend;
+					ctx.FleetsToSend = fleetsLeft;
 
 					fleetsToSend = ctx.FleetsToSend;
 					stop = ctx.Stop;

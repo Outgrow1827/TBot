@@ -17,6 +17,7 @@ namespace TBot.Ogame.Infrastructure.Enums {
 		Harvest = 8,
 		Destroy = 9,
 		MissileAttack = 10,
+		AnomalyEncounter = 14,
 		Expedition = 15,
 		Trade = 16,
 		Discovery = 18

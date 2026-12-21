@@ -184,6 +184,7 @@ namespace Tbot.Workers.Brain {
 						DoLog(LogLevel.Information, $"Best Lifeform Research for {celestial.ToString()}: {buildable.ToString()}");
 
 						Resources xCostBuildable = _calculationService.CalcPrice(buildable, level);
+						xCostBuildable.Deuterium += LeaveDeutPolicy.ForBuilders(_tbotInstance.InstanceSettings.Brain, celestial.Coordinate.Type == Celestials.Moon);
 
 						if (celestial.Resources.IsEnoughFor(xCostBuildable)) {
 							DoLog(LogLevel.Information, $"Lifeform Research {buildable.ToString()} level {level.ToString()} on {celestial.ToString()}");
@@ -311,7 +312,7 @@ namespace Tbot.Workers.Brain {
 													// CargoType, or a moon with only SmallCargo would needlessly split the transport.
 													Ships ships = _calculationService.CalcCargoShipsForPayload(origin.Ships, missingResources, _tbotInstance.UserData.researches.HyperspaceTechnology, _tbotInstance.UserData.serverData, origin.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
 													long originCapacity = _calculationService.CalcFleetCapacity(ships, _tbotInstance.UserData.serverData, _tbotInstance.UserData.researches.HyperspaceTechnology, origin.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
-													long originDeutToLeave = origin.Coordinate.Type == Celestials.Moon ? (long) _tbotInstance.InstanceSettings.Brain.Transports.DeutToLeaveOnMoons : 0;
+													long originDeutToLeave = LeaveDeutPolicy.ForTransport(_tbotInstance.InstanceSettings.Brain, origin.Coordinate.Type == Celestials.Moon);
 													if (originCapacity >= missingResources.TotalResources) {
 														fleetId = await _fleetScheduler.SendFleet(origin, ships, celestial.Coordinate, Missions.Transport, Speeds.HundredPercent, missingResources, deutToLeave: originDeutToLeave);
 														if (fleetId == (int) SendFleetCode.AfterSleepTime) {
@@ -358,7 +359,7 @@ namespace Tbot.Workers.Brain {
 												}
 												TransportSettings transportsSettings = new((bool) _tbotInstance.InstanceSettings.Brain.Transports.Active,
 													preferredShip,
-													(long) _tbotInstance.InstanceSettings.Brain.Transports.DeutToLeaveOnMoons,
+													LeaveDeutPolicy.ForTransport(_tbotInstance.InstanceSettings.Brain, true),
 													(bool) _tbotInstance.InstanceSettings.Brain.Transports.RoundResources,
 													(int) (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.Brain.Transports, "RoundTo") ? _tbotInstance.InstanceSettings.Brain.Transports.RoundTo : 1000),
 													(bool) _tbotInstance.InstanceSettings.Brain.Transports.SendToTheMoonIfPossible,
@@ -371,7 +372,8 @@ namespace Tbot.Workers.Brain {
 														(long) _tbotInstance.InstanceSettings.Brain.Transports.MultipleOrigins.MinimumResourcesToSend,
 														(bool) _tbotInstance.InstanceSettings.Brain.Transports.MultipleOrigins.PriorityToProximityOverQuantity,
 														celestialsToExclude),
-													(bool) _tbotInstance.InstanceSettings.Brain.Transports.StockpileForRoundTrip);
+													(bool) _tbotInstance.InstanceSettings.Brain.Transports.StockpileForRoundTrip,
+									deutToLeaveOnPlanets: LeaveDeutPolicy.ForTransport(_tbotInstance.InstanceSettings.Brain, false));
 
 												
 												Celestial destination;
@@ -411,7 +413,7 @@ namespace Tbot.Workers.Brain {
 													// Counts every cargo-capable ship type actually at this origin, not just the configured
 													// CargoType, so the shipped amount matches the capacity the origin was picked with.
 													var ships = _calculationService.CalcCargoShipsForPayload(shipmentOrigin.Ships, shipmentAmount, _tbotInstance.UserData.researches.HyperspaceTechnology, _tbotInstance.UserData.serverData, shipmentOrigin.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
-													long shipmentOriginDeutToLeave = shipmentOrigin.Coordinate.Type == Celestials.Moon ? (long) _tbotInstance.InstanceSettings.Brain.Transports.DeutToLeaveOnMoons : 0;
+													long shipmentOriginDeutToLeave = LeaveDeutPolicy.ForTransport(_tbotInstance.InstanceSettings.Brain, shipmentOrigin.Coordinate.Type == Celestials.Moon);
 													if (shipmentOrigin.Coordinate.IsSame(destination.Coordinate) && transportsSettings.SendToTheMoonIfPossible && destination.Coordinate.Type == Celestials.Moon)
 														fleetId = await _fleetScheduler.SendFleet(shipmentOrigin, ships, celestial.Coordinate, Missions.Transport, Speeds.HundredPercent, shipmentAmount, deutToLeave: shipmentOriginDeutToLeave);
 													else
@@ -491,7 +493,7 @@ namespace Tbot.Workers.Brain {
 							}
 						}
 					} else {
-						DoLog(LogLevel.Information, $"Skipping {celestial.ToString()}: nothing to build. All research reached _tbotInstance.InstanceSettings MaxResearchLevel ?");
+						DoLog(LogLevel.Information, $"Skipping {celestial.ToString()}: nothing to research: no technology selected in the game is below its MaxTechsXX cap.");
 						stop = true;
 					}
 				}

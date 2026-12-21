@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 
 namespace TBot.WebUI.Models {
@@ -21,6 +21,7 @@ namespace TBot.WebUI.Models {
 		public IReadOnlyList<AutoFarmLogRow> Errors { get; init; } = Array.Empty<AutoFarmLogRow>();
 		public IReadOnlyList<AutoFarmCombatResultRow> CombatResults { get; init; } = Array.Empty<AutoFarmCombatResultRow>();
 		public AutoFarmResultsTotal ResultsTotal { get; init; } = new();
+		public IReadOnlyList<AutoFarmBestTargetRow> BestTargets { get; init; } = Array.Empty<AutoFarmBestTargetRow>();
 
 		public int PendingAttackCount => Reports.Count(report => report.State == "AttackPending");
 	}
@@ -74,6 +75,15 @@ namespace TBot.WebUI.Models {
 
 	// Populated from farm_results_{alias}.json (FeatureResultsStore), written by AutoFarmWorker's
 	// LogResolvedCombatReports once a dispatched attack's real combat report becomes available.
+	public sealed class AutoFarmBestTargetRow {
+		public string Coordinate { get; init; } = string.Empty;
+		public int TimesAttacked { get; init; }
+		public long Metal { get; init; }
+		public long Crystal { get; init; }
+		public long Deuterium { get; init; }
+		public DateTime? LastAttackedUtc { get; init; }
+	}
+
 	public sealed class AutoFarmCombatResultRow {
 		public string Coordinate { get; init; } = string.Empty;
 		public string Summary { get; init; } = string.Empty;

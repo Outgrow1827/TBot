@@ -10,6 +10,8 @@ using Microsoft.Extensions.Logging;
 using Tbot.Includes;
 using Tbot.Services;
 using TBot.Common.Logging;
+using TBot.Model;
+using Tbot.Common.Settings;
 using TBot.Ogame.Infrastructure.Enums;
 using TBot.Ogame.Infrastructure.Models;
 
@@ -89,9 +91,7 @@ namespace Tbot.Workers {
 					DoLog(LogLevel.Information, $"Worker \"{GetWorkerName()}\" closed!");
 				_timer = null;
 			}
-			foreach (var worker in _celestialWorkers.Values) {
-				await worker.StopWorker();
-			}
+			await Task.WhenAll(_celestialWorkers.Values.Select(worker => worker.StopWorker()));
 		}
 		public void ChangeWorkerPeriod(long periodMs) {
 			if (periodMs >= int.MaxValue)
@@ -142,7 +142,7 @@ namespace Tbot.Workers {
 		}
 		public void ReleaseWorker() {
 			if (_sem.CurrentCount == 1) {
-				DoLog(LogLevel.Warning, $"{GetWorkerName()} already released...");
+				DoLog(LogLevel.Debug, $"{GetWorkerName()} already released...");
 			} else {
 				_sem.Release();
 			}
@@ -159,6 +159,10 @@ namespace Tbot.Workers {
 		// Watchdog needs to keep ticking even while the bot is "sleeping" - every other worker
 		// intentionally pauses then, but a hang can happen at any time and sleep periods can last hours.
 		protected virtual bool RunsDuringSleep => false;
+
+		// Defender and Watchdog keep watching while the user plays by hand; everything else steps aside.
+		protected virtual bool PausesInManualMode => true;
+		private bool _manualModeLogged;
 
 		// Workers that check very often can turn off the "Next X execution in..." line, which would otherwise dominate their log.
 		protected virtual bool LogNextExecution => true;
@@ -202,6 +206,17 @@ namespace Tbot.Workers {
 
 				ct.ThrowIfCancellationRequested();
 
+				if (PausesInManualMode && await _tbotInstance.IsOgamedInManualMode()) {
+					var retry = ManualModePause.RetryDelay(TimeSpan.FromSeconds(ManualModeTimeoutSeconds()), Random.Shared);
+					if (!_manualModeLogged) {
+						DoLog(LogLevel.Information, $"Manual mode is on in the game: {GetWorkerName()} pauses and checks again in {retry.TotalSeconds:0}s.");
+						_manualModeLogged = true;
+					}
+					ChangeWorkerPeriod(retry);
+					return;
+				}
+				_manualModeLogged = false;
+
 				LastExecutionStart = DateTime.UtcNow;
 				await Execute();
 				LastExecutionEnd = DateTime.UtcNow;
@@ -221,6 +236,9 @@ namespace Tbot.Workers {
 				ReleaseWorker();
 			}
 		}
+
+		private int ManualModeTimeoutSeconds() =>
+			SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.General, "ManualModeTimeout") ? (int) _tbotInstance.InstanceSettings.General.ManualModeTimeout : 30;
 
 		private void RemoveAllTimers() {
 			foreach (var tim in timers) {

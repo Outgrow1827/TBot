@@ -11,6 +11,12 @@ namespace TBot.Ogame.Infrastructure.Enums {
 		NotEnoughSlots = -2,
 		QuickerToWaitForProduction = -3,
 		NotEnoughRessources = -4,
-		NotEnoughDeuterium = -5
+		NotEnoughDeuterium = -5,
+		TargetInvalid = -6
+	}
+
+	public static class SendFleetCodeExtensions {
+		/// <summary>A positive value is the id of a fleet that really left; zero and the negative values are the SendFleetCode failures.</summary>
+		public static bool WasSent(this int fleetId) => fleetId > (int) SendFleetCode.GenericError;
 	}
 }

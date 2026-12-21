@@ -7,22 +7,6 @@ using System.Threading.Tasks;
 using TBot.Ogame.Infrastructure.Enums;
 
 namespace TBot.Ogame.Infrastructure.Models {
-	public static class LogPrivacy {
-		// Process-wide and one-way: once any instance hides coordinates, no later instance can un-hide them.
-		private static bool _hideCoordinates;
-		private static bool _hideAccountInfo;
-
-		public static bool HideCoordinates {
-			get => _hideCoordinates;
-			set => _hideCoordinates |= value;
-		}
-
-		public static bool HideAccountInfo {
-			get => _hideAccountInfo;
-			set => _hideAccountInfo |= value;
-		}
-	}
-
 	public class Coordinate {
 		public Coordinate(int galaxy = 1, int system = 1, int position = 1, Celestials type = Celestials.Planet) {
 			Galaxy = galaxy;
@@ -36,8 +20,6 @@ namespace TBot.Ogame.Infrastructure.Models {
 		public Celestials Type { get; set; }
 
 		public override string ToString() {
-			if (LogPrivacy.HideCoordinates)
-				return $"[{GetCelestialCode()}:hidden]";
 			return $"[{GetCelestialCode()}:{Galaxy}:{System}:{Position}]";
 		}
 

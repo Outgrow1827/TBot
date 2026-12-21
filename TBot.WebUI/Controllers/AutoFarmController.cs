@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -47,6 +47,7 @@ namespace TBot.WebUI.Controllers {
 				Logs = storage.Logs,
 				Errors = storage.Errors,
 				CombatResults = storage.CombatResults,
+				BestTargets = storage.BestTargets,
 				ResultsTotal = storage.ResultsTotal
 			};
 		}

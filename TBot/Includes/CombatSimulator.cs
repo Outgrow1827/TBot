@@ -171,7 +171,7 @@ namespace Tbot.Includes {
 
 		// Rough metal+crystal cost per unit, used only to weigh the loss percentage - doesn't need to be
 		// exact since it's a relative measure across the attacker's own fleet composition.
-		private static double ApproxUnitValue(Buildables type) => type switch {
+		public static double ApproxUnitValue(Buildables type) => type switch {
 			Buildables.LightFighter => 4200,
 			Buildables.HeavyFighter => 7600,
 			Buildables.Cruiser => 29000,

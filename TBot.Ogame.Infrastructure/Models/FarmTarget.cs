@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -22,6 +22,8 @@ namespace TBot.Ogame.Infrastructure.Models {
 		public double Score { get; set; }
 		public int ProbeRetryCount { get; set; }
 		public DateTime? LastProbeSentAt { get; set; }
+		// A target that was ready to attack in an earlier cycle and was not attacked: it is spied again before any attack.
+		public bool RespyBeforeAttack { get; set; }
 		public bool HasCoords(Coordinate coords) {
 			return coords != null && Celestial?.Coordinate != null
 				&& coords.Galaxy == Celestial.Coordinate.Galaxy

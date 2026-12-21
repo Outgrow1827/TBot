@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -55,6 +55,9 @@ namespace Tbot.Workers {
 				Feature.BrainLifeformAutoResearch => new LifeformsAutoResearchWorker(tbotMainInstance, _ogameService, _fleetScheduler, _calculationService, tbotOgameBridge, this),
 				Feature.AutoDiscovery => new AutoDiscoveryWorker(tbotMainInstance, _ogameService, _fleetScheduler, _calculationService, tbotOgameBridge),
 				Feature.BrainAutoFleetJumpGate => new AutoFleetJumpGateWorker(tbotMainInstance, _ogameService, tbotOgameBridge),
+				Feature.AutoAnomaly => new AutoAnomalyWorker(tbotMainInstance, _ogameService, _fleetScheduler, _calculationService, tbotOgameBridge),
+				Feature.ControlCentreAutoResearch => new ControlCentreAutoResearchWorker(tbotMainInstance, _ogameService, _calculationService, tbotOgameBridge),
+				Feature.LithiumConversion => new LithiumConversionWorker(tbotMainInstance, tbotOgameBridge, _ogameService),
 				Feature.Watchdog => new WatchdogWorker(tbotMainInstance),
 				_ => null
 			};

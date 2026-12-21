@@ -1,4 +1,4 @@
-![TBot - OGame bot](https://ogame-tbot.net/logo-claim.jpg "TBot - OGame bot")
+﻿![TBot - OGame bot](https://ogame-tbot.net/logo-claim.jpg "TBot - OGame bot")
 
 # TBot
 OGame Bot
@@ -91,7 +91,7 @@ Here follows a short explanation of each of them, read the [Wiki](https://github
   * MessageAttacker: TBot sends a message to the attacker(s). The message is picked randomly from the array given in the settings
   * SpyAttacker: TBot automatically spies attacker with set number of probes. This also fires when you're only spied (not just attacked with ships) - it spies back the origin plus its sibling celestial (planet/moon at the same coordinate), and expands to every coordinate previously seen for that player (`MaxKnownCoordinates` caps this), rate-limited per (player, coordinate) via `CooldownMinutes`
   * SpyWatch: TBot sends a Telegram notice when someone spies you, even if `IgnoreProbes` would otherwise skip it silently. Cooldown per origin via `CooldownMinutes`
-  * Alarm: TBot plays a nasty sound if under attack
+  * Alarm: TBot plays a nasty sound if under attack. `Alarm.SoundFile` picks the sound, `Alarm.MaxSeconds` sets how long it repeats each time it starts, and the `/silence` Telegram command, or a click on the attack icon of the game page served by `ogamed`, mutes it for the current attack
   * TelegramMessenger: TBot sends you a notice if under attack (requires additional configuration, see [below](#telegram))
 * Expeditions: TBot will handle them for you
   * TBot can automatically optimize expeditions for your account, sending them from one or multiple origins. Military expos are supported too, by adding a ship type to the automatically calculated optimal fleet or by manually setting the desired fleet.
@@ -103,8 +103,11 @@ Here follows a short explanation of each of them, read the [Wiki](https://github
   * AutoMineLF: TBot will develop you LifeForms buildings up to the given levels. TBot will detect the active lifeform based on lifeform buildings present, so you must build at least a lv 1 building in order to TBot to account for that planet.
   * AutoResearchLF: TBot will research the LifeForms techs you selected up to the given level. Only researches with lv 1 or more will be researched. You must manually select the desired researches and upgrade them to lv 1 or more in order to TBot to account for them.
   * BuyOfferOfTheDay: TBot can buy the daily item from the Trader (check intervals are implemented so you can configure shorter check times when there is the specific event)
+  * Deuterium left behind: `Brain.Transports.LeaveDeut` (`OnPlanets` and `OnMoons`) sets how much deuterium the Brain workers, the fleetsave and AutoRepatriate leave on a planet or a moon. The older lines still work when it is absent
 * AutoFarm: TBot will scan one or more ranges of systems spying inactive players and attacking them with the specified type of ship if they are profitable above a given amount.
-  * FastFarmMode: TBot keeps a persistent cache of discovered targets (coordinates, last known buildings/resources, inactivity, defenses) so it can skip re-scanning/re-probing recently seen targets and extrapolate their current resources from elapsed time instead. Configure `FastFarmMode`, `FastFarmMaxCacheAgeDays` (days) and `FastFarmIncludeMoons` in the instance settings. The extrapolation now also accounts for the target's own character class (Collector gets +25% mine production), read from their last report and kept in sync automatically.
+  * Cycle: each cycle first reads the spy reports of probes sent earlier and attacks the targets worth at least `MinimumResources`, up to `MaxSlots` fleet slots. Then it goes on with the scan and sends new probes without waiting for them to return. The pause between cycles is `CheckIntervalMin`/`CheckIntervalMax`, in minutes.
+  * `ScanOnly`: spy and catalogue targets without ever attacking. It wins over `FastFarmMode`.
+  * FastFarmMode: TBot keeps a persistent cache of discovered targets (coordinates, last known buildings/resources, inactivity, defenses) so it can skip re-scanning/re-probing recently seen targets and extrapolate their current resources from elapsed time instead. Configure `FastFarmMode` and `FastFarmIncludeMoons` in the instance settings; the cache does not expire by age. The extrapolation now also accounts for the target's own character class (Collector gets +25% mine production), read from their last report and kept in sync automatically.
   * A cached/known target already inside `ScanRange` is no longer forcibly re-probed just because the range changed - if its cached report is still fresh (within `KeepReportFor`), it's reused instead, in both FastFarm and normal mode.
   * Attacking defended targets: by default TBot only attacks fully defenceless targets. Set `AcceptableFleetLossPercentage` (0-100) to a value above 0 to allow attacking targets that still have some fleet/defence, as long as a battle simulation predicts the attacker's fleet-value loss stays within that percentage. The simulator now sizes the smallest combat fleet (in 10% steps of what's available) that still wins within that threshold, instead of always committing the whole available combat fleet, and also checks that the loot is worth the resource value expected to be lost (`MinLootToRiskRatio`). `Ships` lists which warship types TBot is allowed to draw on (from the same origin as the cargo ships) to fight through the defence - cargo ships themselves are always controlled separately by `CargoType`, not by this list.
   * Anti-Bashing: TBot keeps a permanent, per-player record (`players_db_<alias>.json`, separate from the farm target cache) of everyone it has farmed. If a player it farmed before ever attacks back, they're permanently blacklisted from AutoFarm from then on, regardless of loot - always on, no setting needed.
@@ -114,8 +117,10 @@ Here follows a short explanation of each of them, read the [Wiki](https://github
   * `RecycleDebris`: for defended targets going through the battle simulation, if the predicted debris field (using the universe's real `DebrisFactor`/`DebrisFactorDef`) is above `MinDebrisToRecycle`, recyclers are sized and dispatched right after the attack, timed to land shortly after it. Off by default.
   * ATTACK_HISTORY: every confirmed combat report is recorded (real loot per coordinate/player, in the same SQLite database as the farm target cache), independent of the espionage-estimate-only anti-bashing record above.
 * AutoHarvest: TBot will harvest expedition debris in your celestials' systems as well as your own DFs
+* LithiumConversion: TBot converts Lithium into another resource (metal, crystal, deuterium or ood) on configured planets through the Orion panel, using Resource and Workload from instance_settings.json.
 * AutoColonize: TBot will make new colonies. Input the list of coordinates of your desired colonies and TBot will do the rest.
 * Manual activity log: when `AutoFarm.Blacklist.ProcessAllReports` is `true`, TBot records any espionage/attack fleet it detects that it did **not** send itself (e.g. actions you took manually in the browser) to `data/manual_activity_<alias>.csv`. Off by default.
+* Login pause: after repeated login failures TBot pauses further login attempts, starting at 15 minutes and growing up to 120 minutes, so the account is not hammered. `General.LoginPause.Active` switches it on or off. Use `/loginpause` to see or clear it.
 * SleepMode: TBot will not interact with your account between the hours specified in settings
   * AutoFleetSave: TBot will keep your fleets safe by dispatching them on the safest mission possible until wake up time (deploy with recall is supported!). `WarnPhalanxExposure` warns (log + Telegram) if the fleet ends up parked on a Planet instead of a Moon, exposed to Phalanx scan.
 * Resource priority order (`General.ResourcePriority`, default `["Deuterium", "Crystal", "Metal"]`): whenever a fleet's requested payload (fleetsave, repatriate, etc.) exceeds its actual cargo capacity, resources are loaded in this order instead of relying on the game's undocumented default - the resource(s) that don't fit are the ones left behind.
@@ -142,7 +147,7 @@ You can control and get info for TBot through a Telegram Bot. In order to enable
 * Get your ChatID
   * Write "/start" to [@getmyid_bot](https://t.me/getmyid_bot)
   * It will answer you a message containing your user ID and chat ID
-  * Insert the newly obtained ID in settings.json under TelegramMessenger.ChatId
+  * Insert the newly obtained ID in settings.json under TelegramMessenger.ChatId (the numeric ID or the @username). Only messages from that chat are answered; any other chat is ignored and a warning is logged
 * Send "/help" to the bot to get a list of the available commands. Here is a list:
   * Core Commands
     * /setmain - Set the TBot main instance to pilot. Format <code>/setmain 0</code>
@@ -162,7 +167,8 @@ You can control and get info for TBot through a Telegram Bot. In order to enable
     * /subscribeauction - Get a notification when next auction will start
     * /ghostsleep - Wait fleets return, ghost harvest for current celestial only, and sleep for 5hours <code>/ghostsleep 4h3m or 3m50s Harvest</code>
     * /ghostsleepall - Wait fleets return, ghost harvest for all celestial and sleep for 5hours <code>/ghostsleepall 4h3m or 3m50s Harvest</code>
-    * /ghost - Ghost for the specified amount of hours on the specified mission. Format: <code>/ghost 4h3m or 3m50s Harvest</code>
+    * /ghost - Ghost for the specified amount of time, mission chosen automatically (use /ghostto to pick one). Format: <code>/ghost 4h3m or 3m50s</code>
+    * /ghostto - Same as /ghost, but with a required mission argument. Format: <code>/ghostto 4h3m or 3m50s Harvest</code>
     * /ghostmoons - Ghost moons fleet for the specified amount of hours on the specified mission. Format: <code>/ghostmoons 4h30m Harvest</code>
     * /switch - Switch current celestial resources and fleets to its planet or moon at the specified speed. Format: <code>/switch 5</code>
     * /deploy - Deploy to celestial with full ships and resources. Format: <code>/deploy 3:41:9 moon/planet 10</code>
@@ -179,6 +185,7 @@ You can control and get info for TBot through a Telegram Bot. In order to enable
     * /sleep - Stop bot for the specified amount of hours. Format: <code>/sleep 4h3m or 3m50s</code>
     * /wakeup - Wakeup bot
     * /cancel - Cancel fleet with specified ID. Format: <code>/cancel 65656</code>
+    * /cancelmission - Cancel all fleets with specified mission. Format: <code>/cancelmission Deploy</code> or other mission
     * /getcelestials - Return the list of your celestials
     * /attacked - check if you're (still) under attack
     * /celestial - Update program current celestial target. Format: <code>/celestial 2:45:8 Moon/Planet</code>
@@ -202,6 +209,15 @@ You can control and get info for TBot through a Telegram Bot. In order to enable
     * /clearcache - Clear FastFarm target cache file for current instance
     * /stopautodiscovery - stop autodiscovery
     * /startautodiscovery - start autodiscovery
+    * /fleetjumpgate - run jump gate worker immediately
+    * /profile - able to load one or multiple profiles. Format: <code>/profile ls/ls-r/reset/load [profilename] [profilenameX] </code>
+    * /state - Short status of the current instance: sleep, slots, fleets, attacks, login pause
+    * /loginpause - Show the login pause. <code>/loginpause clear</code> removes it
+    * /silence - Silence the Defender alarm for the attack that is sounding now
+    * /leavedeut - Show the deuterium left behind on planets and moons (Brain.Transports.LeaveDeut)
+    * /blacklist - List the AutoFarm blacklist: players and coordinates with expiry
+    * /unblacklist - Remove a player or a coordinate from the AutoFarm blacklist. Format: <code>/unblacklist PlayerName</code> or <code>/unblacklist 1:2:3</code>
+    * /farmstats - AutoFarm results: targets that brought loot, raids, total loot and the five best targets
  
 ### Settings Hot Reload
 TBot supports the editing of instance settings even while it is running. It will take care of turning on and off features as well as the specific feature config settings.

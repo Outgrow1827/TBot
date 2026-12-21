@@ -26,16 +26,6 @@ namespace Tbot.Workers {
 			_tbotInstance = tbotInstance;
 		}
 
-		private int GetInactivityThresholdDays() {
-			try {
-				if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "InactivityThresholdDays")) {
-					return (int)_tbotInstance.InstanceSettings.AutoFarm.InactivityThresholdDays;
-				}
-			} catch {
-			}
-			return 7; // default 7 days
-		}
-
 		/// <summary>Checks inactivity from the universe view: true if inactive, false if active, null if unknown.</summary>
 		/// <param name="coordinate">The coordinate to check</param> <param name="playerId">Optional player ID for cross-reference</param>
 		public async Task<bool?> IsInactiveViaUniverseView(Coordinate coordinate, int? playerId = null) {

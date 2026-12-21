@@ -27,6 +27,8 @@ namespace TBot.Ogame.Infrastructure.Models {
 		public bool IsBandit { get; set; }
 		public bool IsStarlord { get; set; }
 		public bool IsInactive { get; set; }
+		// True for the report built from cached data when the probe is skipped; it was never spied in this cycle.
+		public bool IsEstimate { get; set; }
 		public bool IsLongInactive { get; set; }
 
 		// ResourcesBuildings
@@ -82,6 +84,11 @@ namespace TBot.Ogame.Infrastructure.Models {
 		public long? LargeShieldDome { get; set; }
 		public long? AntiBallisticMissiles { get; set; }
 		public long? InterplanetaryMissiles { get; set; }
+
+		// Ships do not count: this is about planetary defenses only.
+		public bool HasDefensiveStructures() =>
+			HasDefensesInformation && (RocketLauncher > 0 || LightLaser > 0 || HeavyLaser > 0 || GaussCannon > 0 || IonCannon > 0 || PlasmaTurret > 0
+				|| SmallShieldDome > 0 || LargeShieldDome > 0 || AntiBallisticMissiles > 0 || InterplanetaryMissiles > 0);
 
 		// Fleets
 		public long? LightFighter { get; set; }

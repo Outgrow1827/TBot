@@ -23,6 +23,9 @@ namespace Tbot.Services {
 
 		ValueTask DisposeAsync();
 
+		/// <summary>True while ogamed is in manual mode; false when unknown, so a failed check never stops the bot.</summary>
+		Task<bool> IsOgamedInManualMode();
+
 		dynamic InstanceSettings { get; }
 		string InstanceAlias { get; }
 		string InstanceSettingsPath { get; }

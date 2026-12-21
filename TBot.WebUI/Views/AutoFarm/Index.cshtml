@@ -1,4 +1,4 @@
-@using System.Text.Json
+﻿@using System.Text.Json
 @using System.Text.Encodings.Web
 @using System.Text.Json.Serialization
 @model TBot.WebUI.Models.AutoFarmDashboardModel
@@ -265,6 +265,21 @@
             </section>`;
         }
 
+        function renderBestTargets(targets) {
+            const rows = targets.length ? targets.map(target => `<tr>
+                <td class="mono">${escapeHtml(target.coordinate)}</td>
+                <td>${formatNumber(target.timesAttacked)}</td>
+                <td class="res-metal">${formatNumber(target.metal)}</td>
+                <td class="res-crystal">${formatNumber(target.crystal)}</td>
+                <td class="res-deuterium">${formatNumber(target.deuterium)}</td>
+                <td class="muted">${formatDate(target.lastAttackedUtc)}</td>
+            </tr>`).join("") : emptyRow(6, "No target has brought loot yet.");
+            return `<section class="panel">
+                <div class="panel-heading"><h2>Best targets</h2><span class="panel-count">${formatNumber(targets.length)}</span></div>
+                <p class="panel-note">The ten coordinates that brought the most loot, summed from the real combat reports.</p>
+                <div class="table-wrap"><table><thead><tr><th>Target</th><th>Raids</th><th>Metal</th><th>Crystal</th><th>Deuterium</th><th>Last raid</th></tr></thead><tbody>${rows}</tbody></table></div>
+            </section>`;
+        }
         function renderErrors(errors) {
             const rows = errors.length ? errors.map(log => `<tr><td>${formatDate(log.dateTimeUtc)}</td><td>${escapeHtml(log.sender)}</td><td class="log-message">${escapeHtml(log.message)}</td></tr>`).join("") : emptyRow(3, "No recent AutoFarm errors or warnings.");
             return `<section class="panel">
@@ -324,6 +339,7 @@
                 renderSystems(data.systems),
                 renderAttacks(data.attacks),
                 renderCombatResults(data.combatResults),
+                renderBestTargets(data.bestTargets || []),
                 renderErrors(data.errors),
                 renderLogs(data.logs)
             ].join("");

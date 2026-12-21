@@ -21,7 +21,7 @@
     <AssemblyVersion>3.5.0.1</AssemblyVersion>
     <FileVersion>3.5.0.1</FileVersion>
     <!-- shown in the console title; release.yml overrides it with the AssemblyVersion plus ".betaN" taken from the tag -->
-    <InformationalVersion>3.5.0.1.beta11</InformationalVersion>
+    <InformationalVersion>3.5.0.1.beta12</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Description>OGame Bot</Description>
     <SignAssembly>False</SignAssembly>
@@ -54,6 +54,14 @@
     <Content Include="..\README.md">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
       <TargetPath>README.md</TargetPath>
+    </Content>
+    <Content Include="..\REFERENCE.md">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+      <TargetPath>REFERENCE.md</TargetPath>
+    </Content>
+    <!-- Default alarm sound (Defender.Alarm.SoundFile); copied only when the file exists in this folder. -->
+    <Content Include="alarm.mp3" Condition="Exists('alarm.mp3')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
 

@@ -24,6 +24,8 @@ namespace TBot.Ogame.Infrastructure.Enums {
 		/// Suitable target detected, attack is ongoing.
 		AttackSent,
 		/// Target not suitable (insufficient resources / too much defense / insufficicent information available).
-		NotSuitable
+		NotSuitable,
+		/// Three espionage attempts did not reveal fleet and defenses; waiting for the single-probe attack check (stored as a number, so it stays last).
+		ProbesExhausted
 	}
 }

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -93,6 +93,22 @@ namespace TBot.Model
 
 			_successfulTargets = new List<SuccessfulTarget>();
 			LoadFromFile();
+		}
+
+		// One instance per file: AutoFarm records, the Telegram command reads, and separate copies would overwrite each other's file.
+		private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, AutoFarmSuccessfulTargets> _shared = new();
+		public static AutoFarmSuccessfulTargets Shared(string fileName) => _shared.GetOrAdd(fileName, name => new AutoFarmSuccessfulTargets(name));
+
+		/// <summary>The targets that yielded the most loot, best first.</summary>
+		public List<SuccessfulTarget> GetTopTargets(int count)
+		{
+			lock (_lock)
+			{
+				return _successfulTargets
+					.OrderByDescending(t => t.TotalLootCollected.Metal + t.TotalLootCollected.Crystal + t.TotalLootCollected.Deuterium)
+					.Take(count)
+					.ToList();
+			}
 		}
 
 		public void RecordAttack(Coordinate coordinate, Resources loot)

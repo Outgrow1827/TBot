@@ -169,6 +169,7 @@ namespace Tbot.Workers.Brain {
 							float costReduction = _calculationService.CalcLFBuildingsResourcesCostBonus(celestial);
 							float popReduction = _calculationService.CalcLFBuildingsPopulationCostBonus(celestial);
 							Resources xCostBuildable = _calculationService.CalcPrice(buildable, level, costReduction, 0, popReduction);
+							xCostBuildable.Deuterium += LeaveDeutPolicy.ForBuilders(_tbotInstance.InstanceSettings.Brain, celestial.Coordinate.Type == Celestials.Moon);
 
 							if (celestial.Resources.IsBuildable(xCostBuildable)) {
 								DoLog(LogLevel.Information, $"Building {buildable.ToString()} level {level.ToString()} on {celestial.ToString()}");
@@ -297,7 +298,7 @@ namespace Tbot.Workers.Brain {
 														// CargoType, or a moon with only SmallCargo would fail this shortcut.
 														Ships ships = _calculationService.CalcCargoShipsForPayload(origin.Ships, missingResources, _tbotInstance.UserData.researches.HyperspaceTechnology, _tbotInstance.UserData.serverData, origin.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
 														long originCapacity = _calculationService.CalcFleetCapacity(ships, _tbotInstance.UserData.serverData, _tbotInstance.UserData.researches.HyperspaceTechnology, origin.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
-														long originDeutToLeave = origin.Coordinate.Type == Celestials.Moon ? (long) _tbotInstance.InstanceSettings.Brain.Transports.DeutToLeaveOnMoons : 0;
+														long originDeutToLeave = LeaveDeutPolicy.ForTransport(_tbotInstance.InstanceSettings.Brain, origin.Coordinate.Type == Celestials.Moon);
 														if (originCapacity >= missingResources.TotalResources) {
 															fleetId = await _fleetScheduler.SendFleet(origin, ships, celestial.Coordinate, Missions.Transport, Speeds.HundredPercent, missingResources, deutToLeave: originDeutToLeave);
 															if (fleetId == (int) SendFleetCode.AfterSleepTime) {
@@ -344,7 +345,7 @@ namespace Tbot.Workers.Brain {
 													}
 													TransportSettings transportsSettings = new((bool) _tbotInstance.InstanceSettings.Brain.Transports.Active,
 														preferredShip,
-														(long) _tbotInstance.InstanceSettings.Brain.Transports.DeutToLeaveOnMoons,
+														LeaveDeutPolicy.ForTransport(_tbotInstance.InstanceSettings.Brain, true),
 														(bool) _tbotInstance.InstanceSettings.Brain.Transports.RoundResources,
 														(int) (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.Brain.Transports, "RoundTo") ? _tbotInstance.InstanceSettings.Brain.Transports.RoundTo : 1000),
 														(bool) _tbotInstance.InstanceSettings.Brain.Transports.SendToTheMoonIfPossible,
@@ -357,7 +358,8 @@ namespace Tbot.Workers.Brain {
 															(long) _tbotInstance.InstanceSettings.Brain.Transports.MultipleOrigins.MinimumResourcesToSend,
 															(bool) _tbotInstance.InstanceSettings.Brain.Transports.MultipleOrigins.PriorityToProximityOverQuantity,
 															celestialsToExclude),
-														(bool) _tbotInstance.InstanceSettings.Brain.Transports.StockpileForRoundTrip);
+														(bool) _tbotInstance.InstanceSettings.Brain.Transports.StockpileForRoundTrip,
+									deutToLeaveOnPlanets: LeaveDeutPolicy.ForTransport(_tbotInstance.InstanceSettings.Brain, false));
 
 													Celestial destination;
 													if ((bool) transportsSettings.SendToTheMoonIfPossible && _calculationService.IsThereMoonHere(allCelestials, celestial)) {
@@ -396,7 +398,7 @@ namespace Tbot.Workers.Brain {
 														// Counts every cargo-capable ship type actually at this origin, not only the configured
 														// CargoType, to match the capacity estimate the origin was picked with.
 														var ships = _calculationService.CalcCargoShipsForPayload(shipmentOrigin.Ships, shipmentAmount, _tbotInstance.UserData.researches.HyperspaceTechnology, _tbotInstance.UserData.serverData, shipmentOrigin.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.serverData.ProbeCargo);
-														long shipmentOriginDeutToLeave = shipmentOrigin.Coordinate.Type == Celestials.Moon ? (long) _tbotInstance.InstanceSettings.Brain.Transports.DeutToLeaveOnMoons : 0;
+														long shipmentOriginDeutToLeave = LeaveDeutPolicy.ForTransport(_tbotInstance.InstanceSettings.Brain, shipmentOrigin.Coordinate.Type == Celestials.Moon);
 														if (shipmentOrigin.Coordinate.IsSame(destination.Coordinate) && transportsSettings.SendToTheMoonIfPossible && destination.Coordinate.Type == Celestials.Moon)
 															fleetId = await _fleetScheduler.SendFleet(shipmentOrigin, ships, celestial.Coordinate, Missions.Transport, Speeds.HundredPercent, shipmentAmount, deutToLeave: shipmentOriginDeutToLeave);
 														else

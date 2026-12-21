@@ -174,7 +174,7 @@ namespace Tbot.Workers {
 			// The number of expeditions still queued for this origin is passed in, so a scarce fleet is split between them instead of given whole to the first one.
 			int expeditionsNumber = Math.Max(1, expeditionsRemainingFromOrigin);
 
-			return _calculationService.CalcFullExpeditionShips(
+			var fleet = _calculationService.CalcFullExpeditionShips(
 				availableShips,
 				primaryShip,
 				expeditionsNumber,
@@ -183,6 +183,32 @@ namespace Tbot.Workers {
 				lfBonuses,
 				_tbotInstance.UserData.userInfo.Class,
 				_tbotInstance.UserData.serverData.ProbeCargo);
+			return AddSecondaryShips(fleet, availableShips, primaryShip, expeditionsNumber);
+		}
+
+		// Expeditions.SecondaryShip (Null = off) joins every fleet in proportion to the primary ships.
+		private Ships AddSecondaryShips(Ships fleet, Ships availableShips, Buildables primaryShip, int pending) {
+			var settings = _tbotInstance.InstanceSettings.Expeditions;
+			string configured = SettingsService.GetSetting<string>(settings, "SecondaryShip", "Null");
+			if (!Enum.TryParse<Buildables>(configured, true, out var secondaryShip) || secondaryShip == Buildables.Null)
+				return fleet;
+			if (secondaryShip == primaryShip || secondaryShip == Buildables.SolarSatellite || secondaryShip == Buildables.Crawler) {
+				DoLog(LogLevel.Warning, "Expeditions.SecondaryShip must be a movable ship different from PrimaryShip; ignoring it.");
+				return fleet;
+			}
+			var toAdd = ExpeditionSecondaryPlanner.Plan(
+				availableShips.GetAmount(secondaryShip),
+				fleet.GetAmount(secondaryShip),
+				pending,
+				fleet.GetAmount(primaryShip),
+				SettingsService.GetSetting<decimal>(settings, "SecondaryToPrimaryRatio", 2M),
+				SettingsService.GetSetting<long>(settings, "MinSecondaryToSend", 0L));
+			if (toAdd == null) {
+				DoLog(LogLevel.Warning, $"Not enough {secondaryShip} for this expedition (MinSecondaryToSend); the fleet is not sent.");
+				return new Ships();
+			}
+			fleet.SetAmount(secondaryShip, fleet.GetAmount(secondaryShip) + toAdd.Value);
+			return fleet;
 		}
 
 		private async Task<Ships> RefreshExpeditionShips(Celestial origin) {
@@ -249,6 +275,9 @@ namespace Tbot.Workers {
 
 		private async Task LogNewExpeditionResults(bool suppressLogging = false) {
 			try {
+				// Off unless asked for: reading the message tab is an extra request every cycle, only to log and store results.
+				if (!SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.Expeditions, "ReadMessages") || !(bool) _tbotInstance.InstanceSettings.Expeditions.ReadMessages)
+					return;
 				var messages = await _ogameService.GetExpeditionMessages();
 				if (messages == null)
 					return;

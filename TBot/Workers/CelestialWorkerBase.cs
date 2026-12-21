@@ -10,6 +10,8 @@ using Microsoft.Extensions.Logging;
 using Tbot.Includes;
 using Tbot.Services;
 using TBot.Common.Logging;
+using TBot.Model;
+using Tbot.Common.Settings;
 using TBot.Ogame.Infrastructure.Enums;
 using TBot.Ogame.Infrastructure.Models;
 
@@ -141,7 +143,7 @@ namespace Tbot.Workers {
 		}
 		public void ReleaseWorker() {
 			if (_sem.CurrentCount == 1) {
-				DoLog(LogLevel.Warning, $"{GetWorkerName()} already released...");
+				DoLog(LogLevel.Debug, $"{GetWorkerName()} already released...");
 			} else {
 				_sem.Release();
 			}
@@ -163,6 +165,8 @@ namespace Tbot.Workers {
 			return Task.CompletedTask;
 		}
 
+		private bool _manualModeLogged;
+
 		private async Task ExecutionWrapper(CancellationToken ct) {
 			var firstExecutionCompletion = _firstExecutionCompletion;
 
@@ -183,6 +187,17 @@ namespace Tbot.Workers {
 				await WaitWorker();
 
 				ct.ThrowIfCancellationRequested();
+
+				if (await _tbotInstance.IsOgamedInManualMode()) {
+					var retry = ManualModePause.RetryDelay(TimeSpan.FromSeconds(SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.General, "ManualModeTimeout") ? (int) _tbotInstance.InstanceSettings.General.ManualModeTimeout : 30), Random.Shared);
+					if (!_manualModeLogged) {
+						DoLog(LogLevel.Information, $"Manual mode is on in the game: {GetWorkerName()} pauses and checks again in {retry.TotalSeconds:0}s.");
+						_manualModeLogged = true;
+					}
+					ChangeWorkerPeriod(retry);
+					return;
+				}
+				_manualModeLogged = false;
 
 				LastExecutionStart = DateTime.UtcNow;
 				await Execute();

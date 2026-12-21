@@ -1,3 +1,4 @@
+﻿using System.IO;
 using System;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
@@ -49,13 +50,13 @@ namespace Tbot.Workers {
 
 				await FakeActivity();
 				_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
+				await _fleetScheduler.ReconcilePendingRecalls();
 				bool isUnderAttack = await _ogameService.IsUnderAttack();
 				DateTime time = await _tbotOgameBridge.GetDateTime();
 				if (isUnderAttack) {
-					if ((bool) _tbotInstance.InstanceSettings.Defender.Alarm.Active)
-						await Task.Run(() => ConsoleHelpers.PlayAlarm(), _ct);
 					DoLog(LogLevel.Warning, "ENEMY ACTIVITY!!!");
 					_tbotInstance.UserData.attacks = await _ogameService.GetAttacks();
+					StartAlarmIfNeeded(_tbotInstance.UserData.attacks.Select(a => a.ID).ToList());
 					foreach (AttackerFleet attack in _tbotInstance.UserData.attacks) {
 						await HandleAttack(attack);
 					}
@@ -83,6 +84,112 @@ namespace Tbot.Workers {
 
 			}
 		}
+		// One extra check per delayed attack, so a late periodic check can never leave the fleetsave to the last seconds.
+		private readonly ConcurrentDictionary<int, bool> _scheduledChecks = new();
+
+		private void ScheduleCheckBeforeImpact(int attackId, int arriveIn) {
+			if (!_scheduledChecks.TryAdd(attackId, true))
+				return;
+			int lead = FleetSaveRecheck.ScheduledCheckLeadSeconds(Random.Shared);
+			int wait = Math.Max(0, arriveIn - lead);
+			DoLog(LogLevel.Information, $"Extra Defender check scheduled in {wait}s, about {lead}s before the impact.");
+			_ = Task.Run(async () => {
+				try {
+					await Task.Delay(TimeSpan.FromSeconds(wait), _ct);
+					_scheduledChecks.TryRemove(attackId, out _);
+					await WaitWorker();
+					try {
+						await Execute();
+					} finally {
+						ReleaseWorker();
+					}
+				} catch (OperationCanceledException) {
+				} catch (Exception e) {
+					_scheduledChecks.TryRemove(attackId, out _);
+					DoLog(LogLevel.Warning, $"Extra Defender check failed: {e.Message}");
+				}
+			}, _ct);
+		}
+
+		// One more look at the attack list right before acting. A failed or slow query keeps the plan; a cancellation counts only when two queries, two seconds apart, agree.
+		private async Task<(bool Canceled, int ArriveIn)> RecheckAttack(AttackerFleet attack) {
+			var first = await QueryAttacks();
+			var result = FleetSaveRecheck.Resolve(attack, first.Fresh, first.Failed, first.StillUnderAttack);
+			if (!result.Canceled)
+				return result;
+			await Task.Delay(TimeSpan.FromSeconds(2), _ct);
+			var second = await QueryAttacks();
+			var confirmation = FleetSaveRecheck.Resolve(attack, second.Fresh, second.Failed, second.StillUnderAttack);
+			return confirmation.Canceled ? confirmation : (false, confirmation.ArriveIn);
+		}
+
+		private async Task<(List<AttackerFleet> Fresh, bool Failed, bool StillUnderAttack)> QueryAttacks() {
+			try {
+				var query = Task.Run(async () => (Attacks: await _ogameService.GetAttacks(), UnderAttack: await _ogameService.IsUnderAttack()));
+				if (await Task.WhenAny(query, Task.Delay(TimeSpan.FromSeconds(4))) == query) {
+					var result = await query;
+					return (result.Attacks, false, result.UnderAttack);
+				}
+			} catch (Exception e) {
+				DoLog(LogLevel.Debug, $"Recheck of the attack list failed, keeping the plan: {e.Message}");
+			}
+			return (null, true, true);
+		}
+
+		private readonly AlarmSilencer _alarmSilencer = new();
+		private Task _alarmTask = Task.CompletedTask;
+		private volatile List<int> _alarmFleetIds = new();
+
+		// Runs beside the attack handling: the sound repeats for up to Alarm.MaxSeconds and must never delay the fleetsave.
+		private void StartAlarmIfNeeded(List<int> fleetIds) {
+			var alarm = _tbotInstance.InstanceSettings.Defender.Alarm;
+			if (!(bool) alarm.Active)
+				return;
+			_alarmFleetIds = fleetIds;
+			_alarmSilencer.Prune(fleetIds);
+			if (!_alarmSilencer.ShouldPlay(fleetIds) || !_alarmTask.IsCompleted)
+				return;
+
+			string soundFile = SettingsService.IsSettingSet(alarm, "SoundFile") ? (string) alarm.SoundFile : "";
+			bool allowSilence = true;
+			int maxSeconds = SettingsService.GetSetting(alarm, "MaxSeconds", 300);
+			if (maxSeconds < 1)
+				maxSeconds = 300;
+			_alarmTask = Task.Run(async () => {
+				try {
+					var path = AlarmPlayer.ResolvePath(soundFile);
+					if (path != null && !File.Exists(path)) {
+						DoLog(LogLevel.Warning, $"Alarm sound file not found: {path}. Using the beep instead.");
+						path = null;
+					}
+					if (allowSilence)
+						{
+								TelegramAlarmSilence.Consume(_tbotInstance.InstanceAlias);
+								await _ogameService.ConsumeAlarmSilence(); // drops a click made while no alarm was sounding
+							}
+					bool fileFailed = false;
+					Func<CancellationToken, Task> playOnce = async token => {
+						if (path != null && !fileFailed) {
+							if (await AlarmPlayer.PlayFileOnce(path, token))
+								return;
+							fileFailed = true;
+							DoLog(LogLevel.Warning, "No audio player available for the alarm sound file (needs PowerShell, afplay, mpg123 or ffplay). Using the beep instead.");
+						}
+						await AlarmPlayer.BeepOnce(token);
+					};
+					bool silenced = await AlarmLoop.Run(playOnce, allowSilence ? async () => TelegramAlarmSilence.Consume(_tbotInstance.InstanceAlias) || await _ogameService.ConsumeAlarmSilence() : null, maxSeconds, TimeSpan.FromSeconds(1), _ct);
+					if (silenced) {
+						_alarmSilencer.SilenceAll(_alarmFleetIds);
+						DoLog(LogLevel.Information, "Alarm silenced for the current attack.");
+					}
+				} catch (Exception e) {
+					DoLog(LogLevel.Warning, $"Alarm failed: {e.Message}");
+				}
+			}, _ct);
+		}
+
+		protected override bool PausesInManualMode => false;
+
 		public override bool IsWorkerEnabledBySettings() {
 			try {
 				return (bool) _tbotInstance.InstanceSettings.Defender.Active;
@@ -282,6 +389,21 @@ namespace Tbot.Workers {
 			} catch {
 			}
 
+			// Anti-Bashing: an attacker AutoFarm farmed before is a retaliator; AutoFarm never targets them again.
+			try {
+				var playersDb = await PlayersDatabase.Load(_tbotInstance.InstanceSettingsPath, _tbotInstance.InstanceAlias);
+				var existing = playersDb.Get(attack.AttackerID, attack.AttackerName);
+				if (existing != null && existing.TimesFarmedByUs > 0) {
+					bool isNewlyBlacklisted = playersDb.RecordRetaliation(attack.AttackerID, attack.AttackerName);
+					await playersDb.Save();
+					if (isNewlyBlacklisted) {
+						DoLog(LogLevel.Critical, $"Anti-Bashing: player {attack.AttackerName} ({attack.AttackerID}), farmed by us {existing.TimesFarmedByUs}x before, just retaliated. Blocked from AutoFarm permanently.");
+						await _tbotInstance.SendTelegramMessage($"Anti-Bashing: {attack.AttackerName} retaliated after we farmed them {existing.TimesFarmedByUs}x. Blocked from AutoFarm permanently.");
+					}
+				}
+			} catch (Exception e) {
+				DoLog(LogLevel.Warning, $"Unable to check/update players database for Anti-Bashing: {e.Message}");
+			}
 
 			try {
 				var wlObj = _tbotInstance.InstanceSettings.Defender.WhiteList;
@@ -437,6 +559,19 @@ namespace Tbot.Workers {
 			}
 
 			if ((bool) _tbotInstance.InstanceSettings.Defender.Autofleet.Active) {
+				var autofleet = _tbotInstance.InstanceSettings.Defender.Autofleet;
+				int arriveIn = attack.ArriveIn;
+				if (FleetSaveRecheck.ShouldRecheck(arriveIn)) {
+					var recheck = await RecheckAttack(attack);
+					if (recheck.Canceled) {
+						DoLog(LogLevel.Warning, $"Attack {attack.ID} on {attack.Destination} is no longer listed (confirmed twice): no fleetsave.");
+						return;
+					}
+					if (recheck.ArriveIn != attack.ArriveIn)
+						DoLog(LogLevel.Information, $"Attack {attack.ID} impact time changed from {attack.ArriveIn}s to {recheck.ArriveIn}s.");
+					arriveIn = recheck.ArriveIn;
+				}
+				int safetyMargin = FleetSaveRecheck.SafetyMarginSeconds(Random.Shared);
 				if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.Defender.Autofleet, "DelayFleetSaveIfImpactOccurLaterThanNextCheck") && (bool) _tbotInstance.InstanceSettings.Defender.Autofleet.DelayFleetSaveIfImpactOccurLaterThanNextCheck) {
 					try {
 					int intervalMax = (int) _tbotInstance.InstanceSettings.Defender.CheckIntervalMax;
@@ -448,16 +583,17 @@ namespace Tbot.Workers {
 							delayThreshold = maxDelaySeconds;
 						}
 					}
-					DoLog(LogLevel.Warning, $"Attack arrives in {attack.ArriveIn} seconds, next check will be in {delayThreshold} seconds MAX");
-					if (attack.ArriveIn > delayThreshold) {
+					DoLog(LogLevel.Warning, $"Attack arrives in {arriveIn} seconds, next check will be in {delayThreshold} seconds MAX (safety margin {safetyMargin}s)");
+					if (FleetSaveRecheck.CanWaitForNextCheck(arriveIn, delayThreshold, safetyMargin)) {
 							if ((bool) _tbotInstance.InstanceSettings.Defender.TelegramMessenger.Active)
 								await _tbotInstance.SendTelegramMessage($"Delaying FleetSave on {attack.Destination.ToString()} arriving at {attack.ArrivalTime.ToString()}");
 							DoLog(LogLevel.Warning, $"Delaying FleetSave on {attack.Destination.ToString()} arriving at {attack.ArrivalTime.ToString()}");
+							ScheduleCheckBeforeImpact(attack.ID, arriveIn);
 							return;
 						} else {
 							if ((bool) _tbotInstance.InstanceSettings.Defender.TelegramMessenger.Active)
-								await _tbotInstance.SendTelegramMessage($"To late to delay fleetsave: impact in {attack.ArriveIn} seconds, under the limite: {delayThreshold} seconds MAX");
-							DoLog(LogLevel.Warning, $"To late to delay fleetsave: impact in {attack.ArriveIn} seconds, under the limite: {delayThreshold} seconds MAX");
+								await _tbotInstance.SendTelegramMessage($"To late to delay fleetsave: impact in {arriveIn} seconds, under the limite: {delayThreshold + safetyMargin} seconds MAX");
+							DoLog(LogLevel.Warning, $"To late to delay fleetsave: impact in {arriveIn} seconds, under the limite: {delayThreshold + safetyMargin} seconds MAX");
 						}
 					} catch (Exception e) {
 						DoLog(LogLevel.Error, $"Could not DELAY fleetsave: an exception has occurred: {e.Message}");
@@ -465,7 +601,7 @@ namespace Tbot.Workers {
 					}
 				}
 				try {
-					var minFlightTime = attack.ArriveIn + (attack.ArriveIn / 100 * 30) + (RandomizeHelper.CalcRandomInterval(IntervalType.SomeSeconds) / 1000);
+					var minFlightTime = arriveIn + (arriveIn / 100 * 30) + (RandomizeHelper.CalcRandomInterval(IntervalType.SomeSeconds) / 1000);
 					await _fleetScheduler.AutoFleetSave(attackedCelestial, false, minFlightTime);
 				} catch (Exception e) {
 					DoLog(LogLevel.Error, $"Could not fleetsave: an exception has occurred: {e.Message}");

@@ -36,8 +36,7 @@
 			"RetryDelaySeconds": 300,
 			"BlacklistAfterFailures": 5,
 			"BlacklistHours": 24
-		},
-		"InactivityThresholdDays": 7
+		}
 	},
 	"AutoColonize": {
 		"Active": false

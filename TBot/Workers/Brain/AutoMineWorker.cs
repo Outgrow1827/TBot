@@ -24,6 +24,7 @@ namespace Tbot.Workers.Brain {
 		private readonly IOgameService _ogameService;
 		private readonly ITBotOgamedBridge _tbotOgameBridge;
 		private ResourceStatsStore _resourceStatsStore;
+		private AbandonFailureStore _abandonFailures;
 		public AutoMineWorker(ITBotMain parentInstance,
 			IOgameService ogameService,
 			IFleetScheduler fleetScheduler,
@@ -101,7 +102,6 @@ namespace Tbot.Workers.Brain {
 					MaxDaysOfInvestmentReturn = (float) _tbotInstance.InstanceSettings.Brain.AutoMine.MaxDaysOfInvestmentReturn,
 					DepositHours = (int) _tbotInstance.InstanceSettings.Brain.AutoMine.DepositHours,
 					BuildDepositIfFull = (bool) _tbotInstance.InstanceSettings.Brain.AutoMine.BuildDepositIfFull,
-					DeutToLeaveOnMoons = (int) _tbotInstance.InstanceSettings.Brain.AutoMine.DeutToLeaveOnMoons,
 					BuildSolarSatellites = (bool) _tbotInstance.InstanceSettings.Brain.AutoMine.BuildSolarSatellites
 				};
 				Fields fieldsSettings = new() {
@@ -127,6 +127,11 @@ namespace Tbot.Workers.Brain {
 					// Only UpdateTypes.Resources returns real resources: UpdateTypes.Fast goes through ogamed's
 					// Planet struct, which has no Resources field, so the stats would be 0.
 					cel = await _tbotOgameBridge.UpdatePlanet(cel, UpdateTypes.Resources);
+					// UpdatePlanet swallows read failures and leaves the data null, which later crashes the build decision.
+					if (cel.Buildings == null || cel.Resources == null) {
+						DoLog(LogLevel.Warning, $"Skipping {cel.ToString()}: planet data could not be read, retrying next cycle.");
+						continue;
+					}
 
 					Planet abaCelestial = await _tbotOgameBridge.UpdatePlanet(cel, UpdateTypes.Fast) as Planet;
 					try {
@@ -157,7 +162,9 @@ namespace Tbot.Workers.Brain {
 					// this guard it is dropped from celestialsToMine forever on a fresh account.
 					int homePlanetId = _calculationService.GetHomePlanetId(_tbotInstance.UserData.celestials);
 					if (cel.ID != homePlanetId && cel.Coordinate.Type == Celestials.Planet && cel.Fields.Built == 0 && (bool) _tbotInstance.InstanceSettings.AutoColonize.Abandon.Active) {
-						if (abaCelestial != null && _calculationService.ShouldAbandon(cel as Planet, cel.Fields.Total, abaCelestial.Temperature.Max, fieldsSettings, temperaturesSettings)) {
+						_abandonFailures ??= await AbandonFailureStore.Load(_tbotInstance.InstanceSettingsPath, _tbotInstance.InstanceAlias);
+						// A planet whose abandon was refused is kept and built on, otherwise it would be skipped forever.
+						if (abaCelestial != null && _calculationService.ShouldAbandon(cel as Planet, cel.Fields.Total, abaCelestial.Temperature.Max, fieldsSettings, temperaturesSettings) && !await _abandonFailures.IsMarked(cel.ID)) {
 							DoLog(LogLevel.Debug, $"Skipping {cel.ToString()}: planet should be abandoned.");
 							includeCelestial = false;
 						} else {

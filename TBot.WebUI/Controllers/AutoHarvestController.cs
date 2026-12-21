@@ -80,7 +80,8 @@ FROM harvest_results;";
 					Crystal = reader.GetInt64(1),
 					Deuterium = reader.GetInt64(2)
 				};
-			} catch {
+			} catch (Exception e) {
+				Serilog.Log.Warning($"Harvest totals for {instanceAlias} could not be read: {e.Message}");
 				return new FeatureResultsTotal();
 			}
 		}

@@ -96,6 +96,12 @@ namespace Tbot.Services {
 
 				// Extract unique values
 				foreach (var instance in _mainSettings.Instances) {
+					// An incomplete entry is skipped with a clear message instead of failing the whole reload.
+					if (!SettingsService.IsSettingSet(instance, "Settings") || !SettingsService.IsSettingSet(instance, "Alias")
+						|| string.IsNullOrWhiteSpace((string) instance.Settings) || string.IsNullOrWhiteSpace((string) instance.Alias)) {
+						_logger.WriteLog(LogLevel.Warning, LogSender.Main, "Ignoring an entry of \"Instances\" that has no \"Settings\" or no \"Alias\".");
+						continue;
+					}
 					string cInstanceSettingPath = new DirectoryInfo(Path.Combine(Path.GetDirectoryName(SettingsAbsoluteFilepath), instance.Settings)).FullName;
 					string alias = instance.Alias;
 
@@ -207,9 +213,16 @@ namespace Tbot.Services {
 					_logger.WriteLog(LogLevel.Information, LogSender.Main, "Activating Telegram Messenger");
 					var logEnabled = SettingsService.IsSettingSet(_mainSettings.TelegramMessenger, "Logging") && (bool) _mainSettings.TelegramMessenger.Logging;
 
-					telegramMessenger = new TelegramMessenger(_telegramLogger, _helpersService,
-						(string) _mainSettings.TelegramMessenger.API, (string) _mainSettings.TelegramMessenger.ChatId, logEnabled);
-					await telegramMessenger.TelegramBot();
+					try {
+						telegramMessenger = new TelegramMessenger(_telegramLogger, _helpersService,
+							(string) _mainSettings.TelegramMessenger.API, (string) _mainSettings.TelegramMessenger.ChatId, logEnabled);
+						await telegramMessenger.TelegramBot();
+					} catch (Exception e) {
+						// A wrong token must not stop the bot from starting, only the Telegram features.
+						_logger.WriteLog(LogLevel.Warning, LogSender.Main, $"Telegram Messenger could not start, continuing without it: {e.Message}");
+						telegramMessenger = null;
+						return;
+					}
 				}
 
 				// Check autoping

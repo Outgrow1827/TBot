@@ -67,7 +67,8 @@ namespace TBot.Model {
 				var loaded = JsonConvert.DeserializeObject<List<FeatureResultEntry>>(File.ReadAllText(_filePath));
 				if (loaded != null)
 					_entries = loaded;
-			} catch {
+			} catch (Exception e) {
+				Serilog.Log.Warning($"Feature results {_filePath} could not be loaded, starting empty: {e.Message}");
 				_entries = new List<FeatureResultEntry>();
 			}
 		}

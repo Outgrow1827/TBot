@@ -273,7 +273,8 @@ namespace Tbot.Workers {
 					GalaxyInfo info;
 					try {
 						info = await GetGalaxyInfoCached(new Coordinate(galaxy, system, 1, Celestials.Planet));
-					} catch {
+					} catch (Exception e) {
+						DoLog(LogLevel.Debug, $"Galaxy info for {galaxy}:{system} failed, skipping: {e.Message}");
 						continue;
 					}
 					var planetInfo = info?.Planets?.FirstOrDefault(p => p != null && p.Coordinate.Position == position);
@@ -299,7 +300,8 @@ namespace Tbot.Workers {
 					GalaxyInfo info;
 					try {
 						info = await GetGalaxyInfoCached(new Coordinate(galaxy, system, 1, Celestials.Planet));
-					} catch {
+					} catch (Exception e) {
+						DoLog(LogLevel.Debug, $"Galaxy info for {galaxy}:{system} failed, skipping: {e.Message}");
 						continue;
 					}
 					if (info?.Planets == null)

@@ -45,7 +45,8 @@ namespace TBot.Model {
 
 			return target.State == FarmState.NotSuitable
 				|| target.State == FarmState.ProbesRequired
-				|| target.State == FarmState.FailedProbesRequired;
+				|| target.State == FarmState.FailedProbesRequired
+				|| target.State == FarmState.ProbesExhausted;
 		}
 	}
 }

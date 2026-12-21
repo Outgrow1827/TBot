@@ -31,6 +31,9 @@ namespace TBot.Common.Logging {
 		AutoFarm,
 		AutoDiscovery,
 		Telegram,
-		Watchdog
+		Watchdog,
+		AutoAnomaly,
+		ControlCentreAutoResearch,
+		LithiumConversion
 	}
 }

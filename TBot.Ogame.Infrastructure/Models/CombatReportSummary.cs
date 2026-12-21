@@ -18,5 +18,14 @@ namespace TBot.Ogame.Infrastructure.Models {
 		public DateTime CreatedAt { get; set; }
 		public Dictionary<string, long> LostShipsAttacker { get; set; } = new();
 		public Dictionary<string, long> LostShipsDefender { get; set; } = new();
+		// ogamed reports only the value each side lost, and whether the attacking fleet was probes only.
+		public long AttackerLostValue { get; set; }
+		public long DefenderLostValue { get; set; }
+		public bool AttackerOnlyProbes { get; set; }
+
+		/// <summary>True when the attack cost at least one espionage probe: the ship list says so, or a probes-only fleet lost anything.</summary>
+		public bool LostEspionageProbe() =>
+			(LostShipsAttacker != null && LostShipsAttacker.TryGetValue("EspionageProbe", out var lost) && lost > 0)
+			|| (AttackerOnlyProbes && AttackerLostValue > 0);
 	}
 }

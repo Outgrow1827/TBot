@@ -11,7 +11,7 @@ namespace Tbot.Helpers {
 		public static void SetTitle(string content = "") {
 			var assembly = Assembly.GetExecutingAssembly();
 			AssemblyName exeInfo = assembly.GetName();
-			// informational version carries the beta label (3.5.0.1.beta11); fall back to the numeric version
+			// informational version carries the beta label (3.5.0.1.beta12); fall back to the numeric version
 			string version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
 				?? exeInfo.Version?.ToString();
 			string info = $"{exeInfo.Name} v{version}";

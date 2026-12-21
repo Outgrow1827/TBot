@@ -50,7 +50,8 @@ namespace TBot.Model {
 			try {
 				return JsonConvert.DeserializeObject<StateDocument>(File.ReadAllText(_path))?.State
 					?? ArtifactStorageState.Active;
-			} catch {
+			} catch (Exception e) {
+				Serilog.Log.Warning($"Artifact storage state {_path} could not be read, using Active: {e.Message}");
 				return ArtifactStorageState.Active;
 			}
 		}

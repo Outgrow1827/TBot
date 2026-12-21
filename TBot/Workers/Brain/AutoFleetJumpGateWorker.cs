@@ -27,6 +27,11 @@ namespace Tbot.Workers.Brain {
 		}
 
 		private dynamic GetJumpGateSettings() {
+			if (_tbotInstance.InstanceSettings.Defender is IDictionary<string, object> defender &&
+				defender.TryGetValue("AutoFleetJumpGate", out var defenderSettings))
+				return defenderSettings;
+
+			// Brain.AutoFleetJumpGate is the older location, still honored.
 			if (_tbotInstance.InstanceSettings.Brain is IDictionary<string, object> brain) {
 				if (brain.TryGetValue("AutoFleetJumpGate", out var currentSettings))
 					return currentSettings;
@@ -34,17 +39,17 @@ namespace Tbot.Workers.Brain {
 				// Keep existing user settings working after the spelling correction.
 				if (brain.TryGetValue("AutoFleepJumpGate", out var legacySettings)) {
 					DoLog(LogLevel.Warning,
-						"Brain.AutoFleepJumpGate is deprecated; rename it to Brain.AutoFleetJumpGate.");
+						"Brain.AutoFleepJumpGate is deprecated; rename it to Defender.AutoFleetJumpGate.");
 					return legacySettings;
 				}
 			}
 
-			throw new InvalidOperationException("Brain.AutoFleetJumpGate settings are missing.");
+			throw new InvalidOperationException("Defender.AutoFleetJumpGate settings are missing.");
 		}
 
 		private List<JumpGateTarget> GetTargetCoordinatesList(dynamic jumpGateSettings) {
 			if (!(jumpGateSettings is IDictionary<string, object> settings))
-				throw new InvalidOperationException("Brain.AutoFleetJumpGate settings are invalid.");
+				throw new InvalidOperationException("Defender.AutoFleetJumpGate settings are invalid.");
 
 			return JumpGateTargetResolver.ResolveAll(settings);
 		}

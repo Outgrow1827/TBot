@@ -67,16 +67,17 @@ namespace Tbot.Workers {
 			IEnumerable<int> availablePositions,
 			int nextPosition,
 			IReadOnlySet<int> blacklistedPositions,
-			int maximum) {
+			int maximum,
+			Random shuffle = null) {
 			if (availablePositions == null || maximum <= 0)
 				return Array.Empty<int>();
 
 			var minimum = Math.Clamp(nextPosition, 1, 15);
-			return availablePositions
+			var candidates = availablePositions
 				.Where(position => position >= minimum && position <= 15)
 				.Where(position => blacklistedPositions == null || !blacklistedPositions.Contains(position))
-				.Distinct()
-				.OrderBy(position => position)
+				.Distinct();
+			return (shuffle == null ? candidates.OrderBy(position => position) : candidates.OrderBy(_ => shuffle.Next()))
 				.Take(maximum)
 				.ToList();
 		}

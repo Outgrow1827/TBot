@@ -26,8 +26,14 @@ namespace Tbot.Workers {
 			return Path.Combine(dataDir, $"players_db_{instanceAlias}.json");
 		}
 
+		// One shared instance per file: AutoFarm and Defender both write, and separate copies would overwrite each other's records on Save.
+		private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, PlayersDatabase> _shared = new();
+		private readonly object _lock = new();
+
 		public static async Task<PlayersDatabase> Load(string instanceSettingsPath, string instanceAlias) {
 			var filePath = GetDatabaseFilePath(instanceSettingsPath, instanceAlias);
+			if (_shared.TryGetValue(filePath, out var cached))
+				return cached;
 			var db = new PlayersDatabase(filePath);
 			if (File.Exists(filePath)) {
 				try {
@@ -39,16 +45,29 @@ namespace Tbot.Workers {
 						else if (!string.IsNullOrEmpty(record.PlayerName))
 							db._byName[record.PlayerName] = record;
 					}
-				} catch {
+				} catch (Exception e) {
+					Serilog.Log.Warning($"Players database {filePath} could not be loaded, starting empty: {e.Message}");
 				}
 			}
-			return db;
+			return _shared.GetOrAdd(filePath, db);
 		}
 
+		// Writers are serialized and the file is replaced atomically: two concurrent writes to the same path throw, and a crash mid-write must not leave a truncated database.
+		private readonly System.Threading.SemaphoreSlim _saveGate = new(1, 1);
+
 		public async Task Save() {
-			var all = _byId.Values.Concat(_byName.Values).ToList();
-			var json = JsonConvert.SerializeObject(all, Formatting.Indented);
-			await File.WriteAllTextAsync(_filePath, json);
+			await _saveGate.WaitAsync();
+			try {
+				string json;
+				lock (_lock) {
+					json = JsonConvert.SerializeObject(_byId.Values.Concat(_byName.Values).ToList(), Formatting.Indented);
+				}
+				string temp = _filePath + ".tmp";
+				await File.WriteAllTextAsync(temp, json);
+				File.Move(temp, _filePath, overwrite: true);
+			} finally {
+				_saveGate.Release();
+			}
 		}
 
 		private PlayerRecord GetOrCreate(int playerId, string playerName) {
@@ -77,11 +96,13 @@ namespace Tbot.Workers {
 		}
 
 		public PlayerRecord Get(int playerId, string playerName) {
-			if (playerId > 0 && _byId.TryGetValue(playerId, out var byId))
-				return byId;
-			if (!string.IsNullOrEmpty(playerName) && _byName.TryGetValue(playerName, out var byName))
-				return byName;
-			return null;
+			lock (_lock) {
+				if (playerId > 0 && _byId.TryGetValue(playerId, out var byId))
+					return byId;
+				if (!string.IsNullOrEmpty(playerName) && _byName.TryGetValue(playerName, out var byName))
+					return byName;
+				return null;
+			}
 		}
 
 		public bool IsBlacklisted(int playerId, string playerName) {
@@ -92,21 +113,25 @@ namespace Tbot.Workers {
 		public void RecordSighting(int playerId, string playerName, string coordinate) {
 			if (playerId <= 0 && string.IsNullOrEmpty(playerName))
 				return;
-			var record = GetOrCreate(playerId, playerName);
-			record.LastKnownCoordinate = coordinate;
-			record.LastSeen = DateTime.UtcNow;
-			RecordKnownCoordinate(record, coordinate);
+			lock (_lock) {
+				var record = GetOrCreate(playerId, playerName);
+				record.LastKnownCoordinate = coordinate;
+				record.LastSeen = DateTime.UtcNow;
+				RecordKnownCoordinate(record, coordinate);
+			}
 		}
 
 		public void RecordFarmed(int playerId, string playerName, string coordinate) {
 			if (playerId <= 0 && string.IsNullOrEmpty(playerName))
 				return;
-			var record = GetOrCreate(playerId, playerName);
-			record.LastKnownCoordinate = coordinate;
-			record.LastSeen = DateTime.UtcNow;
-			record.TimesFarmedByUs++;
-			record.LastFarmedDate = DateTime.UtcNow;
-			RecordKnownCoordinate(record, coordinate);
+			lock (_lock) {
+				var record = GetOrCreate(playerId, playerName);
+				record.LastKnownCoordinate = coordinate;
+				record.LastSeen = DateTime.UtcNow;
+				record.TimesFarmedByUs++;
+				record.LastFarmedDate = DateTime.UtcNow;
+				RecordKnownCoordinate(record, coordinate);
+			}
 		}
 
 		private static void RecordKnownCoordinate(PlayerRecord record, string coordinate) {
@@ -119,26 +144,31 @@ namespace Tbot.Workers {
 
 		// All distinct coordinates ever observed for this player (attacks, spying, farming).
 		public List<string> GetKnownCoordinates(int playerId, string playerName) {
-			return Get(playerId, playerName)?.KnownCoordinates ?? new List<string>();
+			lock (_lock) {
+				return new List<string>(Get(playerId, playerName)?.KnownCoordinates ?? new List<string>());
+			}
 		}
 
 		public void RecordConfirmedLoot(int playerId, string playerName, long loot) {
 			if (playerId <= 0 && string.IsNullOrEmpty(playerName))
 				return;
-			var record = GetOrCreate(playerId, playerName);
-			record.TotalConfirmedLoot += loot;
+			lock (_lock) {
+				GetOrCreate(playerId, playerName).TotalConfirmedLoot += loot;
+			}
 		}
 
 		// Returns true only the first time this player retaliates, so the caller alerts once.
 		public bool RecordRetaliation(int playerId, string playerName) {
 			if (playerId <= 0 && string.IsNullOrEmpty(playerName))
 				return false;
-			var record = GetOrCreate(playerId, playerName);
-			bool wasAlreadyBlacklisted = record.RetaliatedAgainstUs;
-			record.RetaliatedAgainstUs = true;
-			record.RetaliationCount++;
-			record.LastRetaliationDate = DateTime.UtcNow;
-			return !wasAlreadyBlacklisted;
+			lock (_lock) {
+				var record = GetOrCreate(playerId, playerName);
+				bool wasAlreadyBlacklisted = record.RetaliatedAgainstUs;
+				record.RetaliatedAgainstUs = true;
+				record.RetaliationCount++;
+				record.LastRetaliationDate = DateTime.UtcNow;
+				return !wasAlreadyBlacklisted;
+			}
 		}
 	}
 }

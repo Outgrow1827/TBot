@@ -24,6 +24,7 @@ namespace Tbot.Workers {
 
 		// Scan-once-remember-after cache for galaxy occupancy lookups, static so it survives worker re-instantiations and evicted on every write so it cannot grow for the process lifetime.
 		private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (GalaxyInfo Info, DateTime FetchedAt)> _galaxyScanCache = new();
+		private AbandonFailureStore _abandonFailures;
 		// Hard cap independent of CheckIntervalMax, in case a very wide scan range (many
 		// galaxies) is configured - bounds worst-case memory instead of growing unbounded.
 		private const int MaxGalaxyScanCacheEntries = 1000;
@@ -180,10 +181,15 @@ namespace Tbot.Workers {
 					var dic = new Dictionary<Coordinate, Celestial>();
 
 					int homePlanetId = _calculationService.GetHomePlanetId(_tbotInstance.UserData.celestials);
+					_abandonFailures ??= await AbandonFailureStore.Load(_tbotInstance.InstanceSettingsPath, _tbotInstance.InstanceAlias);
 
 					foreach (Planet planet in _tbotInstance.UserData.celestials.Where(c => c is Planet)) {
 						if (planet.ID == homePlanetId) {
 							DoLog(LogLevel.Debug, $"Skipping abandon check on {planet.ToString()}: this is the main/home planet (lowest planet ID), never abandon it.");
+							continue;
+						}
+						if (await _abandonFailures.IsMarked(planet.ID)) {
+							DoLog(LogLevel.Debug, $"Skipping abandon check on {planet.ToString()}: a previous abandon attempt was refused.");
 							continue;
 						}
 						Planet tempCelestial = await _tbotOgameBridge.UpdatePlanet(planet, UpdateTypes.Fast) as Planet;
@@ -196,7 +202,8 @@ namespace Tbot.Workers {
 									// The freed system may still be cached as occupied, so it is dropped and re-scanned live next time.
 									_galaxyScanCache.TryRemove($"{_tbotInstance.InstanceSettings.Credentials.Universe}:{tempCelestial.Coordinate.Galaxy}:{tempCelestial.Coordinate.System}", out _);
 								} else {
-									DoLog(LogLevel.Debug, $"Failed Abandon on {tempCelestial.ToString()} - {abandonCriteria}.");
+									DoLog(LogLevel.Warning, $"Failed Abandon on {tempCelestial.ToString()} - {abandonCriteria}. The planet will not be offered for abandon again.");
+									await _abandonFailures.Mark(tempCelestial, abandonCriteria);
 								}
 							} else {
 								DoLog(LogLevel.Debug, $"No planet should be abandoned - {tempCelestial.ToString()}: {abandonCriteria}");
@@ -214,8 +221,11 @@ namespace Tbot.Workers {
 					_tbotInstance.UserData.researches = await _tbotOgameBridge.UpdateResearches();
 					var maxPlanets = _calculationService.CalcMaxPlanets(_tbotInstance.UserData.researches);
 					var currentPlanets = _tbotInstance.UserData.celestials.Where(c => c.Coordinate.Type == Celestials.Planet).Count();
-					var slotsToLeaveFree = (int) (_tbotInstance.InstanceSettings.AutoColonize.SlotsToLeaveFree ?? 0);
-					if (currentPlanets + slotsToLeaveFree < maxPlanets) {
+					// Planet slots left empty (not fleet slots); SlotsToLeaveFree is the old name of this key and still works.
+						var planetsToLeaveFree = SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoColonize, "PlanetSlotsToLeaveFree")
+							? (int) _tbotInstance.InstanceSettings.AutoColonize.PlanetSlotsToLeaveFree
+							: (int) (_tbotInstance.InstanceSettings.AutoColonize.SlotsToLeaveFree ?? 0);
+					if (currentPlanets + planetsToLeaveFree < maxPlanets) {
 						_tbotInstance.log(LogLevel.Information, LogSender.Colonize, "A new planet is needed.");
 
 						_tbotInstance.UserData.slots = await _tbotOgameBridge.UpdateSlots();
@@ -276,7 +286,7 @@ namespace Tbot.Workers {
 							origin = await _tbotOgameBridge.UpdatePlanet(origin, UpdateTypes.Ships);
 							origin = await _tbotOgameBridge.UpdatePlanet(origin, UpdateTypes.LFBonuses);
 
-							var neededColonizers = maxPlanets - currentPlanets - slotsToLeaveFree;
+							var neededColonizers = maxPlanets - currentPlanets - planetsToLeaveFree;
 
 							if (origin.Ships.ColonyShip >= neededColonizers) {
 								var minTemp = (int) _tbotInstance.InstanceSettings.AutoColonize.Abandon.MinTemperatureAcceptable;

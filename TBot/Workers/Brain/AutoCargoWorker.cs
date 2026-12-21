@@ -1,3 +1,4 @@
+using Tbot.Common.Settings;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -30,6 +31,12 @@ namespace Tbot.Workers.Brain {
 			_fleetScheduler = fleetScheduler;
 			_calculationService = calculationService;
 			_tbotOgameBridge = tbotOgameBridge;
+		}
+
+		// What the Brain may spend here: the deuterium reserve of Brain.LeaveDeut stays untouched.
+		private Resources SpendableResources(Celestial celestial) {
+			long keep = LeaveDeutPolicy.ForBuilders(_tbotInstance.InstanceSettings.Brain, celestial.Coordinate.Type == Celestials.Moon);
+			return new Resources(celestial.Resources.Metal, celestial.Resources.Crystal, Math.Max(0, celestial.Resources.Deuterium - keep));
 		}
 
 		protected override async Task Execute() {
@@ -112,11 +119,23 @@ namespace Tbot.Workers.Brain {
 					if (ownedCargoShips2 + neededCargos > (long) _tbotInstance.InstanceSettings.Brain.AutoCargo.MaxCargosToKeep)
 						neededCargos = (long) _tbotInstance.InstanceSettings.Brain.AutoCargo.MaxCargosToKeep - ownedCargoShips2;
 
+						var cargoSettings = _tbotInstance.InstanceSettings.Brain.AutoCargo;
+						int maxConstructionMinutes = SettingsService.IsSettingSet(cargoSettings, "MaxConstructionMinutes") ? (int) cargoSettings.MaxConstructionMinutes : 120;
+						if (maxConstructionMinutes > 0) {
+							tempCelestial = await _tbotOgameBridge.UpdatePlanet(tempCelestial, UpdateTypes.Facilities);
+							long predictedMinutes = _calculationService.CalcProductionTime(preferredCargoShip, (int) neededCargos, _tbotInstance.UserData.serverData, tempCelestial.Facilities) / 60;
+							if (predictedMinutes > maxConstructionMinutes) {
+								long cappedCargos = Math.Max(1, neededCargos * maxConstructionMinutes / predictedMinutes);
+								DoLog(LogLevel.Information, $"{tempCelestial.ToString()}: capping {preferredCargoShip} order from {neededCargos} to {cappedCargos} (would take {predictedMinutes}min, cap is {maxConstructionMinutes}min).");
+								neededCargos = cappedCargos;
+							}
+						}
+						var spendable = SpendableResources(tempCelestial);
 						var cost = _calculationService.CalcPrice(preferredCargoShip, (int) neededCargos);
-						if (tempCelestial.Resources.IsEnoughFor(cost))
+						if (spendable.IsEnoughFor(cost))
 							DoLog(LogLevel.Information, $"{tempCelestial.ToString()}: Building {neededCargos}x{preferredCargoShip.ToString()}");
 						else {
-							var buildableCargos = _calculationService.CalcMaxBuildableNumber(preferredCargoShip, tempCelestial.Resources);
+							var buildableCargos = _calculationService.CalcMaxBuildableNumber(preferredCargoShip, spendable);
 							DoLog(LogLevel.Information, $"{tempCelestial.ToString()}: Not enough resources to build {neededCargos}x{preferredCargoShip.ToString()}. {buildableCargos.ToString()} will be built instead.");
 							neededCargos = buildableCargos;
 						}

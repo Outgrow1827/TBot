@@ -115,7 +115,7 @@ namespace Tbot.Workers.Brain {
 							});
 							celestialsToMine.Add(cel);
 						} else {
-							DoLog(LogLevel.Debug, $"Celestial {cel.ToString()}: No Next Lifeform technology to build found. All research reached _tbotInstance.InstanceSettings MaxResearchLevel ?");
+							DoLog(LogLevel.Debug, $"Celestial {cel.ToString()}: Nothing to research: no technology selected in the game is below its MaxTechsXX cap (select a technology in the game to have it researched).");
 						}
 
 					}
