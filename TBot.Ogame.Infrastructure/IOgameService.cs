@@ -111,8 +111,8 @@ namespace TBot.Ogame.Infrastructure {
 		Task<OrionActionResult> OrionActivateMission(long anomalyMissionId);
 		Task<OrionActionResult> OrionCollectRewards(long spaceObjectId);
 		Task<OrionLithium> GetOrionLithium();
-	Task<bool> OrionStartLithiumConversion(string resource, int workload, string token);
-	Task<bool> OrionStopLithiumConversion(string spaceObjectId, string token);
+	Task<OrionActionResult> OrionStartLithiumConversion(int planetId, string resource, int workload);
+	Task<OrionActionResult> OrionStopLithiumConversion(string spaceObjectId);
 		Task<OrionScannerInfo> GetOrionScannerInfo();
 		Task<List<OrionTechnology>> GetOrionTechnologies(int planetId);
 		Task<OrionActionResult> OrionUpgradeTechnology(int planetId, int technologyId);

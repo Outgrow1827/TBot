@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Tbot.Common.Settings;
@@ -33,16 +34,25 @@ namespace Tbot.Workers {
 					return;
 				}
 				var planets = Settings.Planet;
+				var known = await _tbotOgameBridge.UpdatePlanets(UpdateTypes.Ships);
 				foreach (var p in planets) {
 					string resource = SettingsService.IsSettingSet(p, "Resource") ? (string) p.Resource : "deuterium";
 					int workload = SettingsService.IsSettingSet(p, "Workload") ? (int) p.Workload : 100;
 					string spaceObjectId = $"{p.Galaxy}:{p.System}:{p.Position}";
+					int galaxy = Convert.ToInt32(p.Galaxy), system = Convert.ToInt32(p.System), position = Convert.ToInt32(p.Position);
+					// The conversion runs on the planet it is sent to, so its ID is resolved here instead of using the panel's selection.
+					var planet = known.FirstOrDefault(c => c?.Coordinate != null && c.Coordinate.Type == Celestials.Planet &&
+						c.Coordinate.Galaxy == galaxy && c.Coordinate.System == system && c.Coordinate.Position == position);
+					if (planet == null) {
+						DoLog(LogLevel.Warning, $"LithiumConversion planet {spaceObjectId} matches none of your planets: skipped.");
+						continue;
+					}
 					DoLog(LogLevel.Information,
 						$"LithiumConversion planet {spaceObjectId} -> resource={resource}, workload={workload}");
 					try {
-						var started = await _ogameService.OrionStartLithiumConversion(resource, workload, "");
+						var started = await _ogameService.OrionStartLithiumConversion(planet.ID, resource, workload);
 						DoLog(LogLevel.Information,
-							$"LithiumConversion start for {spaceObjectId}: {(started ? "OK" : "failed")}");
+							$"LithiumConversion start for {spaceObjectId}: {(started.Success ? "OK" : "failed: " + started.Message)}");
 					} catch (Exception ex) {
 						DoLog(LogLevel.Error, $"LithiumConversion start error for {spaceObjectId}: {ex.Message}");
 					}

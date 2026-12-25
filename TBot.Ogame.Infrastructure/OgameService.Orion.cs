@@ -31,19 +31,18 @@ namespace TBot.Ogame.Infrastructure {
 			return await GetAsync<OrionLithium>("/bot/orion/lithium");
 		}
 
-		// Starts/stops Lithium conversion on a planet (form: lithiumConvertingResource, lithiumConvertingWorkload, token).
-		// The conversion spends Lithium, so a failed reply is never retried.
-		public async Task<bool> OrionStartLithiumConversion(string resource, int workload, string token) {
-			return await PostOnceAsync<bool>("/bot/orion/lithium/start",
+		// Starts Lithium conversion on the given planet (form: planetID, lithiumConvertingResource, lithiumConvertingWorkload).
+		// The conversion spends Lithium, so a failed reply is never retried. The ogamed reply is an OrionActionResult object, not a bool.
+		public async Task<OrionActionResult> OrionStartLithiumConversion(int planetId, string resource, int workload) {
+			return await PostOnceAsync<OrionActionResult>("/bot/orion/lithium/start",
+				new KeyValuePair<string, string>("planetID", planetId.ToString()),
 				new KeyValuePair<string, string>("lithiumConvertingResource", resource),
-				new KeyValuePair<string, string>("lithiumConvertingWorkload", workload.ToString()),
-				new KeyValuePair<string, string>("token", token));
+				new KeyValuePair<string, string>("lithiumConvertingWorkload", workload.ToString()));
 		}
 
-		public async Task<bool> OrionStopLithiumConversion(string spaceObjectId, string token) {
-			return await PostOnceAsync<bool>("/bot/orion/lithium/stop",
-				new KeyValuePair<string, string>("spaceObjectId", spaceObjectId.ToString()),
-				new KeyValuePair<string, string>("token", token));
+		public async Task<OrionActionResult> OrionStopLithiumConversion(string spaceObjectId) {
+			return await PostOnceAsync<OrionActionResult>("/bot/orion/lithium/stop",
+				new KeyValuePair<string, string>("spaceObjectId", spaceObjectId));
 		}
 
 		// The three actions below spend Lithium or change the mission list, so a failed reply is never retried.
