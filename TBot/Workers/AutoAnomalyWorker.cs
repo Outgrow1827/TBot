@@ -48,6 +48,12 @@ namespace Tbot.Workers {
 			SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoAnomaly, "AcceptableFleetLossPercentage")
 				? (double) _tbotInstance.InstanceSettings.AutoAnomaly.AcceptableFleetLossPercentage : 10;
 
+		// Null when the key is absent: reading an absent dynamic key would otherwise yield 0 through NullExceptionPreventer.
+		private long? IntervalSetting(string name) {
+			var autoAnomaly = _tbotInstance.InstanceSettings.AutoAnomaly;
+			return SettingsService.IsSettingSet(autoAnomaly, name) ? (long?) Convert.ToInt64((object) autoAnomaly[name]) : null;
+		}
+
 		private bool MissionFlag(string name, bool fallback) => Flag(_tbotInstance.InstanceSettings.AutoAnomaly.Missions, name, fallback);
 
 		private double MinDurationHours() {
@@ -108,9 +114,8 @@ namespace Tbot.Workers {
 				DoLog(LogLevel.Error, $"An error occured: {e.Message}");
 				DoLog(LogLevel.Debug, e.StackTrace);
 			} finally {
-				long interval = RandomizeHelper.CalcRandomInterval(
-					(int) _tbotInstance.InstanceSettings.AutoAnomaly.CheckIntervalMin,
-					(int) _tbotInstance.InstanceSettings.AutoAnomaly.CheckIntervalMax);
+				var (minMinutes, maxMinutes) = AnomalyScanPolicy.CheckIntervalMinutes(IntervalSetting("CheckIntervalMin"), IntervalSetting("CheckIntervalMax"));
+				long interval = RandomizeHelper.CalcRandomInterval(minMinutes, maxMinutes);
 				// A cargo or combat fleet that found no free slot waits for the next check; other workers free slots within minutes.
 				if (_noFleetSlot && interval > 60000)
 					interval = 60000;

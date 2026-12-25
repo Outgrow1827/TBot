@@ -59,6 +59,14 @@ namespace TBot.Model {
 			return Math.Max(0, allowed - activeDeliveries);
 		}
 
+		// Check interval in minutes (RandomizeHelper.CalcRandomInterval(int, int) multiplies by 60000). A missing key used to read as 0
+		// (NullExceptionPreventer converts to 0), which made the worker run every 0 ms. Missing or invalid values fall back to 1..2 minutes.
+		public static (int Min, int Max) CheckIntervalMinutes(long? min, long? max) {
+			int lo = (int) Math.Max(1, min ?? 1);
+			int hi = (int) Math.Max(lo, max ?? lo + 1);
+			return (lo, hi);
+		}
+
 		// The panel's wave header reads "current / total" with a localised label (e.g. "Wave: 2 / 4", "Welle: 2 / 4").
 		// Returns the current wave, or null when it does not parse.
 		public static int? CurrentWaveNumber(string waveText) {
