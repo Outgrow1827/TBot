@@ -129,10 +129,11 @@ namespace TBot.Ogame.Infrastructure.Models {
 		}
 
 		public Ships GetMovableShips() {
-			Ships tempShips = this;
-			tempShips.SolarSatellite = 0;
-			tempShips.Crawler = 0;
-			return tempShips;
+			// A copy: zeroing the fields of "this" would silently remove satellites and crawlers from the caller's fleet.
+			Ships movable = (Ships) MemberwiseClone();
+			movable.SolarSatellite = 0;
+			movable.Crawler = 0;
+			return movable;
 		}
 
 		public Ships Add(Buildables buildable, long quantity) {

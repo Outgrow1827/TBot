@@ -24,8 +24,9 @@ namespace Tbot.Workers {
 		private readonly ITBotOgamedBridge _tbotOgameBridge;
 		// Delivery missions that already got their cargo fleet in this run; forgotten once the mission is gone.
 		private readonly HashSet<long> _deliveriesSent = new();
-		// Per type (PvP or not): the lowest level whose wave no planet could beat, and the warships at home then. Kept in memory only.
-		private readonly Dictionary<bool, (long Level, long Ships)> _unbeatable = new();
+		// Per type (PvP or not) and galaxy: the lowest level whose wave no planet could beat, and the warships at home then.
+		// Galaxy is part of the key so a level beaten-or-not in one galaxy does not block anomalies in another. Kept in memory only.
+		private readonly Dictionary<(bool IsPvp, int Galaxy), (long Level, long Ships)> _unbeatable = new();
 		private long _combatShipCount;
 		// Set when a fleet could not leave for lack of a free fleet slot; the next check then comes sooner.
 		private bool _noFleetSlot;
@@ -196,8 +197,8 @@ namespace Tbot.Workers {
 				DoLog(LogLevel.Information, "No combat fleet to send: only Delivery anomalies will be activated.");
 				candidates = candidates.Where(s => s.IsDelivery).ToList();
 			}
-			foreach (var skipped in candidates.Where(s => !s.IsDelivery && _unbeatable.TryGetValue(s.IsPvp, out var u) && AnomalyScanPolicy.SkipUnbeatable(s.Level, u.Level, _combatShipCount, u.Ships)).ToList()) {
-				DoLog(LogLevel.Information, $"Not activating \"{skipped.Name}\" (level {skipped.Level}): a {(skipped.IsPvp ? "PvP" : "PvE")} anomaly of level {_unbeatable[skipped.IsPvp].Level} could not be beaten and the warfleet has not grown.");
+			foreach (var skipped in candidates.Where(s => !s.IsDelivery && _unbeatable.TryGetValue((s.IsPvp, s.Coordinate.Galaxy), out var u) && AnomalyScanPolicy.SkipUnbeatable(s.Level, u.Level, _combatShipCount, u.Ships)).ToList()) {
+				DoLog(LogLevel.Information, $"Not activating \"{skipped.Name}\" (level {skipped.Level}): a {(skipped.IsPvp ? "PvP" : "PvE")} anomaly of level {_unbeatable[(skipped.IsPvp, skipped.Coordinate.Galaxy)].Level} in galaxy {skipped.Coordinate.Galaxy} could not be beaten and the warfleet has not grown.");
 				candidates.Remove(skipped);
 			}
 			long combatLeft = AnomalyScanPolicy.CombatSlotsFree(scanner?.DiscoveryCapacity ?? 0, activeMissions.Count(m => !m.IsDelivery));
@@ -384,7 +385,8 @@ namespace Tbot.Workers {
 					// A wave that a fleet could beat but cannot reach in time says nothing about its strength, so the level is not marked.
 					if (!tooFar) {
 						long shipsNow = planets.Sum(p => AnomalyFleetPlanner.CountCombatShips(p.Ships));
-						_unbeatable[mission.IsPvp] = (_unbeatable.TryGetValue(mission.IsPvp, out var known) && known.Level < mission.Level ? known.Level : mission.Level, shipsNow);
+						var key = (mission.IsPvp, mission.Coordinate.Galaxy);
+						_unbeatable[key] = (_unbeatable.TryGetValue(key, out var known) && known.Level < mission.Level ? known.Level : mission.Level, shipsNow);
 					}
 					DoLog(LogLevel.Information, $"No planet can beat wave {wave.Number} of \"{mission.Name}\" ({mission.SpaceObjectID}) in time within {AcceptableLossPercentage}% fleet loss.");
 					continue;
