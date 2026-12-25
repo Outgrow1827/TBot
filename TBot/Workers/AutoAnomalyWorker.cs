@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -48,6 +49,15 @@ namespace Tbot.Workers {
 			SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoAnomaly, "AcceptableFleetLossPercentage")
 				? (double) _tbotInstance.InstanceSettings.AutoAnomaly.AcceptableFleetLossPercentage : 10;
 
+		// Typed readers with a fallback for an absent key. An absent key read directly yields 0 (NullExceptionPreventer), or false, silently.
+		private static double Num(dynamic section, string name, double fallback) =>
+			SettingsService.IsSettingSet(section, name) ? Convert.ToDouble((object) section[name], CultureInfo.InvariantCulture) : fallback;
+
+		private static int Int(dynamic section, string name, int fallback) => (int) Num(section, name, fallback);
+
+		private static bool Bool(dynamic section, string name, bool fallback) =>
+			SettingsService.IsSettingSet(section, name) ? Convert.ToBoolean((object) section[name], CultureInfo.InvariantCulture) : fallback;
+
 		// Null when the key is absent: reading an absent dynamic key would otherwise yield 0 through NullExceptionPreventer.
 		private long? IntervalSetting(string name) {
 			var autoAnomaly = _tbotInstance.InstanceSettings.AutoAnomaly;
@@ -58,7 +68,7 @@ namespace Tbot.Workers {
 
 		private double MinDurationHours() {
 			var autoAnomaly = _tbotInstance.InstanceSettings.AutoAnomaly;
-			return SettingsService.IsSettingSet(autoAnomaly, "MinDurationHours") ? (double) autoAnomaly.MinDurationHours : 0;
+			return Num(autoAnomaly, "MinDurationHours", 0);
 		}
 
 		// Galaxy of Scan.Planet, set at the start of each run; results from another galaxy (an old wrong scan) are ignored so a new scan can run.
@@ -145,8 +155,8 @@ namespace Tbot.Workers {
 				return; // no combat fleet and no Delivery: nothing a scan finds could be activated
 			if (!SettingsService.IsSettingSet(scan, "Range"))
 				return;
-			int range = (int) scan.Range;
-			double minToStart = SettingsService.IsSettingSet(scan, "MinLithiumToStart") ? (double) scan.MinLithiumToStart : 0;
+			int range = Int(scan, "Range", 1);
+			double minToStart = Num(scan, "MinLithiumToStart", 0);
 
 			var waiting = (await _ogameService.GetOrionScanResults() ?? new List<OrionScanResult>()).Any(s => AcceptsScan(s) && AnomalyScanPolicy.CanActivate(s.IsDelivery, combatOk));
 			var lithium = await _ogameService.GetOrionLithium();
@@ -303,6 +313,12 @@ namespace Tbot.Workers {
 						}
 						if (await ArrivesDuringSleep(flight.Time, mission.Name))
 						continue;
+					// The plan read the cargo ships a moment ago; another send may have taken them since.
+					var now = await _tbotOgameBridge.UpdatePlanet(origin, UpdateTypes.Ships);
+					if ((now.Ships?.LargeCargo ?? 0) < plan.Large || (now.Ships?.SmallCargo ?? 0) < plan.Small) {
+						DoLog(LogLevel.Information, $"Skipping {origin.Coordinate} for \"{mission.Name}\": the cargo ships left since the plan.");
+						continue;
+					}
 					DoLog(LogLevel.Information, $"Delivery \"{mission.Name}\" ({mission.SpaceObjectID}): needs {required:N0} of cargo capacity ({(incoming > 0 ? "incoming fleet" : "reward")}); sending {plan.Large:N0} large and {plan.Small:N0} small cargo ships ({plan.Large * largeCapacity + plan.Small * smallCapacity:N0} capacity, {(plan.Large * largeCapacity + plan.Small * smallCapacity) / (double) required:0.00}x) from {origin.Coordinate}.");
 					int result = await _fleetScheduler.SendFleet(origin, cargo, target, Missions.AnomalyEncounter, Speeds.HundredPercent);
 					if (result > 0) {
@@ -348,7 +364,7 @@ namespace Tbot.Workers {
 		// A fleet that would arrive while the bot sleeps is not sent: nothing could react to the fight or collect the reward then.
 		private async Task<bool> ArrivesDuringSleep(long flightSeconds, string missionName) {
 			var settings = _tbotInstance.InstanceSettings;
-			if (!SettingsService.IsSettingSet(settings, "SleepMode") || !(bool) settings.SleepMode.Active)
+			if (!SettingsService.IsSettingSet(settings, "SleepMode") || !Bool(settings.SleepMode, "Active", false))
 				return false;
 			if (!DateTime.TryParse((string) settings.SleepMode.GoToSleep, out DateTime goToSleep) || !DateTime.TryParse((string) settings.SleepMode.WakeUp, out DateTime wakeUp))
 				return false;
