@@ -40,9 +40,7 @@ namespace Tbot.Workers {
 			_tbotOgameBridge = tbotOgameBridge;
 		}
 
-		private static bool Flag(dynamic section, string name, bool fallback) {
-			return SettingsService.IsSettingSet(section, name) ? (bool) section[name] : fallback;
-		}
+		private static bool Flag(dynamic section, string name, bool fallback) => Bool(section, name, fallback);
 
 		// Same idea as AutoFarm.AcceptableFleetLossPercentage; here 0 means no loss is accepted, so a missing key falls back to 10.
 		private double AcceptableLossPercentage =>

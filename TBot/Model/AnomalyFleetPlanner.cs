@@ -25,9 +25,9 @@ namespace TBot.Model {
 		private static readonly Buildables[] WithPathfinder = CombatTypes.Append(Buildables.Pathfinder).ToArray();
 		private const int Steps = 20;
 
-		public static bool HasCombatShips(Ships available) => available != null && CombatTypes.Any(t => available.GetAmount(t) > 0);
+		public static bool HasCombatShips(Ships available) => available != null && WithPathfinder.Any(t => available.GetAmount(t) > 0);
 
-		public static long CountCombatShips(Ships available) => available == null ? 0 : CombatTypes.Sum(t => available.GetAmount(t));
+		public static long CountCombatShips(Ships available) => available == null ? 0 : WithPathfinder.Sum(t => available.GetAmount(t));
 
 		// Same wave in both readings: the plan made on one must not be sent against a wave that changed in between.
 		public static bool SameWave(OrionWave a, OrionWave b) =>

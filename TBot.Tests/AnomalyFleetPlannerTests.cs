@@ -69,5 +69,12 @@ namespace TBot.Tests {
 			Assert.False(AnomalyFleetPlanner.HasCombatShips(new Ships { LargeCargo = 500 }));
 			Assert.False(AnomalyFleetPlanner.HasCombatShips(null));
 		}
+
+		[Fact]
+		public void APathfinderOnlyFleetCountsAsCombat() {
+			var ships = new Ships { Pathfinder = 3 };
+			Assert.True(AnomalyFleetPlanner.HasCombatShips(ships));
+			Assert.Equal(3, AnomalyFleetPlanner.CountCombatShips(ships));
+		}
 	}
 }
