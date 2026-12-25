@@ -63,6 +63,17 @@ namespace TBot.Model {
 		public static bool SkipUnbeatable(long level, long unbeatableLevel, long combatShips, long combatShipsThen) =>
 			unbeatableLevel > 0 && level >= unbeatableLevel && combatShips <= combatShipsThen;
 
+		// The veto table is keyed by type and by the galaxy of the anomaly itself, not of Scan.Planet: without Scan.Planet the
+		// scan accepts every galaxy, so one galaxy's verdict must not block another's.
+		public static void RecordUnbeatable(IDictionary<(bool IsPvp, int Galaxy), (long Level, long Ships)> table, bool isPvp, int galaxy, long level, long combatShips) {
+			var key = (isPvp, galaxy);
+			long lowest = table.TryGetValue(key, out var known) && known.Level < level ? known.Level : level;
+			table[key] = (lowest, combatShips);
+		}
+
+		public static bool IsVetoed(IDictionary<(bool IsPvp, int Galaxy), (long Level, long Ships)> table, bool isPvp, int galaxy, long level, long combatShips) =>
+			table.TryGetValue((isPvp, galaxy), out var known) && SkipUnbeatable(level, known.Level, combatShips, known.Ships);
+
 		// Returns null when a scan may run, otherwise the reason it must not.
 		public static string WhyNotScan(double lithium, double minLithiumToStart, bool acceptableAnomalyWaiting, long discoveryUsed, long discoveryCapacity) {
 			if (DiscoveryFull(discoveryUsed, discoveryCapacity))
