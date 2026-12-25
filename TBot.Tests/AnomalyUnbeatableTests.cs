@@ -45,6 +45,15 @@ namespace TBot.Tests {
 		}
 
 		[Fact]
+		public void AHarderVerdictDoesNotReplaceTheCountOfAnEasierOne() {
+			var table = NewTable();
+			AnomalyScanPolicy.RecordUnbeatable(table, false, 2, 9, 100);
+			AnomalyScanPolicy.RecordUnbeatable(table, false, 2, 15, 500);
+
+			Assert.Equal((9L, 100L), table[(false, 2)]);
+		}
+
+		[Fact]
 		public void AWarfleetThatGrewLiftsTheVeto() {
 			var table = NewTable();
 			AnomalyScanPolicy.RecordUnbeatable(table, false, 2, 9, 5);

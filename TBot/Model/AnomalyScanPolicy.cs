@@ -59,9 +59,10 @@ namespace TBot.Model {
 			return Math.Max(0, allowed - activeDeliveries);
 		}
 
-		// The panel's wave header reads "Wave: current / total" (e.g. "Wave: 2 / 4"). Returns the current wave, or null when it does not parse.
+		// The panel's wave header reads "current / total" with a localised label (e.g. "Wave: 2 / 4", "Welle: 2 / 4").
+		// Returns the current wave, or null when it does not parse.
 		public static int? CurrentWaveNumber(string waveText) {
-			var m = System.Text.RegularExpressions.Regex.Match(waveText ?? "", @"Wave:\s*(\d+)\s*/\s*(\d+)");
+			var m = System.Text.RegularExpressions.Regex.Match(waveText ?? "", @"(\d+)\s*/\s*(\d+)");
 			return m.Success && int.TryParse(m.Groups[1].Value, out int current) ? current : null;
 		}
 
@@ -84,8 +85,9 @@ namespace TBot.Model {
 		// scan accepts every galaxy, so one galaxy's verdict must not block another's.
 		public static void RecordUnbeatable(IDictionary<(bool IsPvp, int Galaxy), (long Level, long Ships)> table, bool isPvp, int galaxy, long level, long combatShips) {
 			var key = (isPvp, galaxy);
-			long lowest = table.TryGetValue(key, out var known) && known.Level < level ? known.Level : level;
-			table[key] = (lowest, combatShips);
+			// The ship count belongs to the lowest level: a harder anomaly's verdict must not replace the evidence of an easier one.
+			if (!table.TryGetValue(key, out var known) || level < known.Level)
+				table[key] = (level, combatShips);
 		}
 
 		public static bool IsVetoed(IDictionary<(bool IsPvp, int Galaxy), (long Level, long Ships)> table, bool isPvp, int galaxy, long level, long combatShips) =>

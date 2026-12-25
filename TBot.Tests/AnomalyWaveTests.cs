@@ -10,8 +10,18 @@ namespace TBot.Tests {
 		[InlineData("Wave: 2 / 4", 2)]
 		[InlineData("Wave: 1 / 1", 1)]
 		[InlineData("Wave:3/6", 3)]
+		[InlineData("Welle: 2 / 4", 2)]
 		public void ReadsTheCurrentWaveFromThePanelHeader(string text, int expected) {
 			Assert.Equal(expected, AnomalyScanPolicy.CurrentWaveNumber(text));
+		}
+
+		[Fact]
+		public void JsonIntegersReadAsDoubleThroughDynamicSettings() {
+			// Settings are dynamic and a JSON integer arrives as long: the cast must still work.
+			dynamic section = new System.Dynamic.ExpandoObject();
+			section.AcceptableFleetLossPercentage = 10L;
+			double value = section.AcceptableFleetLossPercentage;
+			Assert.Equal(10.0, value);
 		}
 
 		[Theory]

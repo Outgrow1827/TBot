@@ -80,16 +80,21 @@ namespace Tbot.Workers {
 				// The panel redirects when the selected planet has no scanner, so every call starts from Scan.Planet.
 				var autoAnomaly = _tbotInstance.InstanceSettings.AutoAnomaly;
 				_scanGalaxy = 0;
+				bool centerMissing = false;
 				if (SettingsService.IsSettingSet(autoAnomaly, "Scan") && SettingsService.IsSettingSet(autoAnomaly.Scan, "Planet")) {
 					var center = await FindPlanet(autoAnomaly.Scan.Planet);
 					if (center != null) {
 						_scanGalaxy = center.Coordinate.Galaxy;
 						await _ogameService.SetOrionPlanet(center.ID);
+					} else {
+						// Without a center every galaxy would pass the filter, so nothing is scanned, activated or sent this run.
+						centerMissing = true;
+						DoLog(LogLevel.Warning, "AutoAnomaly.Scan.Planet matches none of your planets: no scan, activation or fleet this run; rewards are still collected.");
 					}
 				}
 				var missions = await _ogameService.GetOrionMissions() ?? new List<OrionMission>();
 				await CollectRewards(missions);
-				if (!_tbotInstance.UserData.isSleeping) {
+				if (!_tbotInstance.UserData.isSleeping && !centerMissing) {
 					bool combatOk = await HasCombatFleet();
 					await ScanIfNeeded(combatOk);
 					await ActivateScanned(missions, combatOk);
@@ -141,6 +146,10 @@ namespace Tbot.Workers {
 			var waiting = (await _ogameService.GetOrionScanResults() ?? new List<OrionScanResult>()).Any(s => AcceptsScan(s) && AnomalyScanPolicy.CanActivate(s.IsDelivery, combatOk));
 			var lithium = await _ogameService.GetOrionLithium();
 			var scanner = await _ogameService.GetOrionScannerInfo();
+			if (scanner == null) {
+				DoLog(LogLevel.Warning, "Not scanning: the scanner panel could not be read.");
+				return;
+			}
 			int level = (int) scanner.MaxLevel;
 			var why = AnomalyScanPolicy.WhyNotScan(lithium.Current, minToStart, waiting, scanner.DiscoveryUsed, scanner.DiscoveryCapacity);
 			if (why != null) {
@@ -390,7 +399,10 @@ namespace Tbot.Workers {
 				if (best == null) {
 					// A wave that a fleet could beat but cannot reach in time says nothing about its strength, so the level is not marked.
 					if (!tooFar) {
-						long shipsNow = planets.Sum(p => AnomalyFleetPlanner.CountCombatShips(p.Ships));
+						// Ships already on their way to an anomaly are not at home but still belong to the warfleet; leaving them out
+						// would record a lower count and lift the veto when they return.
+						long shipsNow = planets.Sum(p => AnomalyFleetPlanner.CountCombatShips(p.Ships))
+							+ _tbotInstance.UserData.fleets.Where(f => f.Mission == Missions.AnomalyEncounter).Sum(f => AnomalyFleetPlanner.CountCombatShips(f.Ships));
 						AnomalyScanPolicy.RecordUnbeatable(_unbeatable, mission.IsPvp, mission.Coordinate.Galaxy, mission.Level, shipsNow);
 					}
 					DoLog(LogLevel.Information, $"No planet can beat wave {wave.Number} of \"{mission.Name}\" ({mission.SpaceObjectID}) in time within {AcceptableLossPercentage}% fleet loss.");
