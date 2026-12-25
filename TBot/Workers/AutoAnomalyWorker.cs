@@ -235,7 +235,7 @@ namespace Tbot.Workers {
 		// Combat needs warships at home. An anomaly no fleet could beat is held back per level by _unbeatable, not here.
 		private async Task<bool> HasCombatFleet() {
 			var planets = await _tbotOgameBridge.UpdatePlanets(UpdateTypes.Ships);
-			_combatShipCount = planets.Where(p => p.Coordinate.Type == Celestials.Planet).Sum(p => AnomalyFleetPlanner.CountCombatShips(p.Ships));
+			_combatShipCount = planets.Where(p => AnomalyScanPolicy.IsWarfleetLocation(p.Coordinate.Type)).Sum(p => AnomalyFleetPlanner.CountCombatShips(p.Ships));
 			return _combatShipCount > 0;
 		}
 
@@ -352,7 +352,7 @@ namespace Tbot.Workers {
 			if (withWaves.Count == 0)
 				return;
 			var planets = (await _tbotOgameBridge.UpdatePlanets(UpdateTypes.Ships))
-				.Where(c => c.Coordinate.Type == Celestials.Planet && c.Ships != null).ToList();
+				.Where(c => AnomalyScanPolicy.IsWarfleetLocation(c.Coordinate.Type) && c.Ships != null).ToList();
 			_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
 			foreach (var mission in withWaves) {
 				var target = new Coordinate(mission.Coordinate.Galaxy, mission.Coordinate.System, mission.Coordinate.Position, Celestials.DeepSpace);
@@ -361,7 +361,13 @@ namespace Tbot.Workers {
 					DoLog(LogLevel.Information, $"A fleet of yours is already on its way to \"{mission.Name}\" ({mission.SpaceObjectID}).");
 					continue;
 				}
-				var wave = mission.Waves.OrderBy(w => w.Number).First();
+				// The wave on the panel is the one currently fighting ("Wave: current / total"); the tooltips may list more than that.
+					var currentWave = AnomalyScanPolicy.CurrentWaveNumber(mission.WaveText);
+					var wave = currentWave.HasValue ? mission.Waves.FirstOrDefault(w => w.Number == currentWave.Value) : null;
+					if (wave == null) {
+						DoLog(LogLevel.Information, $"Skipping \"{mission.Name}\" ({mission.SpaceObjectID}): the current wave is not listed (panel says \"{mission.WaveText}\").");
+						continue;
+					}
 				AnomalyFleetPlan best = null;
 				Celestial bestOrigin = null;
 				long bestFlight = 0;
@@ -372,7 +378,7 @@ namespace Tbot.Workers {
 						continue;
 					var prediction = _calculationService.CalcFleetPrediction(planet.Coordinate, target, plan.Fleet, Missions.AnomalyEncounter, Speeds.HundredPercent,
 						_tbotInstance.UserData.researches, _tbotInstance.UserData.serverData, planet.LFBonuses, _tbotInstance.UserData.userInfo.Class, _tbotInstance.UserData.allianceClass);
-					if (mission.NextWaveSeconds > 0 && prediction.Time >= mission.NextWaveSeconds) {
+					if (!AnomalyScanPolicy.ReachesBeforeWave(prediction.Time, mission.NextWaveSeconds)) {
 						DoLog(LogLevel.Information, $"Skipping {planet.Coordinate} for \"{mission.Name}\": the fleet needs {TimeSpan.FromSeconds(prediction.Time)}, the wave arrives in {TimeSpan.FromSeconds(mission.NextWaveSeconds)}.");
 						tooFar = true;
 						continue;
@@ -393,7 +399,19 @@ namespace Tbot.Workers {
 				if (await ArrivesDuringSleep(bestFlight, mission.Name))
 					continue;
 				DoLog(LogLevel.Information, $"Plan for \"{mission.Name}\" wave {wave.Number}: send {best.Fleet} from {bestOrigin.Coordinate} (flight {TimeSpan.FromSeconds(bestFlight)}), expected loss value {best.ExpectedLossValue:N0} ({best.LossPercentage:F1}% of the fleet sent).");
-				int result = await _fleetScheduler.SendFleet(bestOrigin, best.Fleet, target, Missions.AnomalyEncounter, Speeds.HundredPercent);
+				// Read the panel again right before the send: the wave may have ended or changed, and the timer kept running since the plan.
+					var fresh = (await _ogameService.GetOrionMissions() ?? new List<OrionMission>()).FirstOrDefault(m => m.SpaceObjectID == mission.SpaceObjectID);
+					var freshCurrent = fresh == null ? null : AnomalyScanPolicy.CurrentWaveNumber(fresh.WaveText);
+					var freshWave = freshCurrent.HasValue ? fresh.Waves.FirstOrDefault(w => w.Number == freshCurrent.Value) : null;
+					if (freshWave == null || !AnomalyFleetPlanner.SameWave(freshWave, wave)) {
+						DoLog(LogLevel.Information, $"Not sending to \"{mission.Name}\": the wave changed since the plan; it will be planned again on the next check.");
+						continue;
+					}
+					if (!AnomalyScanPolicy.ReachesBeforeWave(bestFlight, fresh.NextWaveSeconds)) {
+						DoLog(LogLevel.Information, $"Not sending to \"{mission.Name}\": the fleet needs {TimeSpan.FromSeconds(bestFlight)}, the wave arrives in {TimeSpan.FromSeconds(fresh.NextWaveSeconds)} (margin {AnomalyScanPolicy.WaveMarginSeconds}s).");
+						continue;
+					}
+					int result = await _fleetScheduler.SendFleet(bestOrigin, best.Fleet, target, Missions.AnomalyEncounter, Speeds.HundredPercent);
 				DoLog(result > 0 ? LogLevel.Information : LogLevel.Warning, result > 0 ? $"Combat fleet sent to \"{mission.Name}\" at {target}." : $"Combat fleet for \"{mission.Name}\" was not sent (code {result}).");
 				if (result == (int) SendFleetCode.NotEnoughSlots)
 					_noFleetSlot = true;

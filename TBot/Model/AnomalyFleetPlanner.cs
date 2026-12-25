@@ -29,6 +29,11 @@ namespace TBot.Model {
 
 		public static long CountCombatShips(Ships available) => available == null ? 0 : CombatTypes.Sum(t => available.GetAmount(t));
 
+		// Same wave in both readings: the plan made on one must not be sent against a wave that changed in between.
+		public static bool SameWave(OrionWave a, OrionWave b) =>
+			a != null && b != null && a.Number == b.Number && a.Weapons == b.Weapons && a.Shielding == b.Shielding && a.Armour == b.Armour &&
+			a.Ships.Count == b.Ships.Count && a.Ships.All(kv => b.Ships.TryGetValue(kv.Key, out long n) && n == kv.Value);
+
 		public static Ships WaveToShips(OrionWave wave, double margin = 0) {
 			var ships = new Ships();
 			foreach (var kv in wave.Ships)

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using TBot.Ogame.Infrastructure.Enums;
 
 namespace TBot.Model {
 	// Decides whether AutoAnomaly may spend Lithium on a new scan. The game still refuses a scan it cannot pay for.
@@ -57,6 +58,22 @@ namespace TBot.Model {
 			long allowed = combatViable && discoveryCapacity >= 2 ? discoveryCapacity - 1 : discoveryCapacity;
 			return Math.Max(0, allowed - activeDeliveries);
 		}
+
+		// The panel's wave header reads "Wave: current / total" (e.g. "Wave: 2 / 4"). Returns the current wave, or null when it does not parse.
+		public static int? CurrentWaveNumber(string waveText) {
+			var m = System.Text.RegularExpressions.Regex.Match(waveText ?? "", @"Wave:\s*(\d+)\s*/\s*(\d+)");
+			return m.Success && int.TryParse(m.Groups[1].Value, out int current) ? current : null;
+		}
+
+		// A fleet must land this many seconds before the next wave: the margin absorbs the time between the check and the send.
+		public const long WaveMarginSeconds = 10;
+
+		// True when a fleet with this flight time still lands before the wave. nextWaveSeconds <= 0 means no wave timer is known.
+		public static bool ReachesBeforeWave(long flightSeconds, long nextWaveSeconds) =>
+			nextWaveSeconds <= 0 || flightSeconds + WaveMarginSeconds < nextWaveSeconds;
+
+		// Planets and moons both carry warships and can launch a combat fleet; debris and deep space cannot.
+		public static bool IsWarfleetLocation(Celestials type) => type == Celestials.Planet || type == Celestials.Moon;
 
 		// A combat anomaly is skipped when an earlier one of the same type and an equal or lower level had a wave no fleet could beat,
 		// unless the warfleet has grown since then. Activating it would only spend Lithium on a fight that cannot be won.
