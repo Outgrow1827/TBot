@@ -18,6 +18,9 @@ using TBot.WebUI.Models;
 namespace TBot.WebUI.Services {
 	// Dashboard reader: why a target is not attacked, and the blacklist.
 	public partial class AutoFarmDashboardReader {
+		// Cargo refusals name their own target; without it the last 'Attacking target' line is used.
+		private static readonly Regex ExplicitTarget = new(@"for target (?<coord>\[[^\]]+\])", RegexOptions.Compiled);
+
 		private static Dictionary<string, string> BuildTargetReasons(List<LogRecord> logs) {
 			var reasons = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 			string? currentAttackTarget = null;
@@ -26,11 +29,15 @@ namespace TBot.WebUI.Services {
 				if (log.Message.Contains("Attacking target", StringComparison.OrdinalIgnoreCase) && coordinate != null)
 					currentAttackTarget = coordinate;
 
-				if (currentAttackTarget != null && log.Message.Contains("Insufficient", StringComparison.OrdinalIgnoreCase)) {
+				if (log.Message.Contains("Insufficient", StringComparison.OrdinalIgnoreCase)) {
+					var explicitTarget = ExplicitTarget.Match(log.Message);
+					var key = explicitTarget.Success ? ExtractCoordinate(explicitTarget.Groups["coord"].Value) : currentAttackTarget;
+					if (key != null) {
 					var cargo = RequiredCargo.Match(log.Message);
-					reasons[currentAttackTarget] = cargo.Success
+					reasons[key] = cargo.Success
 						? $"Blocked: {cargo.Groups["amount"].Value.Trim()} {cargo.Groups["ship"].Value} required"
 						: "Blocked: insufficient fleet capacity";
+					}
 				}
 
 				if (log.Message.Contains("Ignoring previously handled non-actionable espionage report", StringComparison.OrdinalIgnoreCase) && coordinate != null)
