@@ -126,13 +126,13 @@ namespace Tbot.Workers {
 			return result.Value;
 		}
 
-		// Failed fleetsave attempts per attack, capped by FleetSaveRetryPolicy.
+		// Failed fleetsave attempts per attack, for the log only; FleetSaveRetryPolicy decides by time left.
 		private readonly ConcurrentDictionary<int, int> _fleetSaveFailures = new();
 
-		private void ScheduleRetryCheck(int attackId) {
+		private void ScheduleRetryCheck(int attackId, int seconds) {
 			_ = Task.Run(async () => {
 				try {
-					await Task.Delay(TimeSpan.FromSeconds(FleetSaveRetryPolicy.RetryDelaySeconds), _ct);
+					await Task.Delay(TimeSpan.FromSeconds(seconds), _ct);
 					await WaitWorker();
 					try {
 						await Execute();
@@ -672,16 +672,17 @@ namespace Tbot.Workers {
 						_pendingFleetSaves.TryRemove(attackKey, out _);
 						_fleetSaveFailures.TryRemove(attack.ID, out _);
 					} else {
-						// Nothing left the planet. Keep the attack pending and retry on a short timer while it is still ahead, a few times at most.
+						// Nothing left the planet. Keep the attack pending and retry on a timer while there is time left before impact.
 						int failures = _fleetSaveFailures.AddOrUpdate(attack.ID, 1, (_, n) => n + 1);
-						if (FleetSaveRetryPolicy.ShouldRetry(failures, arriveIn)) {
+						if (FleetSaveRetryPolicy.ShouldRetry(arriveIn)) {
+							int retrySeconds = FleetSaveRetryPolicy.RetryIntervalSeconds(arriveIn);
 							_handledAttackIds.TryRemove(attackKey, out _);
 							_pendingFleetSaves[attackKey] = true;
-							ScheduleRetryCheck(attack.ID);
-							DoLog(LogLevel.Warning, $"Fleetsave for attack {attack.ID} was not sent (attempt {failures}); retrying in {FleetSaveRetryPolicy.RetryDelaySeconds}s.");
+							ScheduleRetryCheck(attack.ID, retrySeconds);
+							DoLog(LogLevel.Warning, $"Fleetsave for attack {attack.ID} was not sent (attempt {failures}); retrying in {retrySeconds}s, {arriveIn}s before impact.");
 						} else {
 							_pendingFleetSaves.TryRemove(attackKey, out _);
-							DoLog(LogLevel.Error, $"Fleetsave for attack {attack.ID} was not sent after {failures} attempt(s), {arriveIn}s before impact: giving up.");
+							DoLog(LogLevel.Error, $"Fleetsave for attack {attack.ID} was not sent after {failures} attempt(s), {arriveIn}s before impact: too close to retry.");
 						}
 					}
 				} catch (Exception e) {
