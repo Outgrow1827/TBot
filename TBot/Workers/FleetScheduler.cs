@@ -269,6 +269,10 @@ if (
 					if (payload.Food < 0)
 						payload.Food = 0;
 					payload = ApplyResourcePriority(payload, ships, origin, playerClass);
+					if (AutoFarmCargoDiagnostics.BlocksDispatch(_tbotInstance)) {
+						AutoFarmCargoDiagnostics.Write(_tbotInstance, "dispatch-blocked", origin, new { Mission = mission.ToString(), Ships = ships, Reason = "CargoDiagnostics.BlockFleetDispatch" });
+						return (int) SendFleetCode.GenericError;
+					}
 					Fleet newFleet = await _ogameService.SendFleet(origin, ships, destination, mission, speed, payload);
 					if (newFleet == null) {
 						_tbotInstance.log(LogLevel.Warning, LogSender.FleetScheduler, $"Unable to send fleet from {origin.Coordinate.ToString()}: no ships to send.");

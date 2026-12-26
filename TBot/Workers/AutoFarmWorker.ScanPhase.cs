@@ -196,7 +196,7 @@ namespace Tbot.Workers {
 
 						if (celestialProbes[bestOrigin.Origin.ID] < neededProbes) {
 							_tbotInstance.log(LogLevel.Warning, LogSender.AutoFarm, $"Insufficient probes ({celestialProbes[bestOrigin.Origin.ID]}/{neededProbes}).");
-							if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "BuildProbes") && _tbotInstance.InstanceSettings.AutoFarm.BuildProbes == true) {
+							if (!AutoFarmCargoDiagnostics.BlocksDispatch(_tbotInstance) && SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "BuildProbes") && _tbotInstance.InstanceSettings.AutoFarm.BuildProbes == true) {
 								var probeBuild = await BuildMissingProbes(bestOrigin, celestialProbes, neededProbes, rangeIndex, galaxy, system);
 								if (probeBuild == ProbeBuildOutcome.StopTargets)
 									break;
