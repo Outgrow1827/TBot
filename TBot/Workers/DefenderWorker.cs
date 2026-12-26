@@ -87,6 +87,18 @@ namespace Tbot.Workers {
 		// One extra check per delayed attack, so a late periodic check can never leave the fleetsave to the last seconds.
 		private readonly ConcurrentDictionary<int, bool> _scheduledChecks = new();
 
+		// Settings are hand-edited JSON: "true" or "yes" where a boolean belongs must not throw, or HandleAttack sends no fleetsave at all.
+		private bool AutofleetFlag(string name, bool fallback) {
+			dynamic autofleet = _tbotInstance.InstanceSettings.Defender.Autofleet;
+			if (!SettingsService.IsSettingSet(autofleet, name))
+				return fallback;
+			object raw = autofleet[name];
+			var result = SettingFlag.Read(raw, fallback);
+			if (result.Problem != null)
+				DoLog(LogLevel.Warning, $"Defender.Autofleet.{name}: {result.Problem}; using {fallback}.");
+			return result.Value;
+		}
+
 		private void ScheduleCheckBeforeImpact(int attackId, int arriveIn) {
 			if (!_scheduledChecks.TryAdd(attackId, true))
 				return;
@@ -558,7 +570,7 @@ namespace Tbot.Workers {
 				}
 			}
 
-			if ((bool) _tbotInstance.InstanceSettings.Defender.Autofleet.Active) {
+			if (AutofleetFlag("Active", false)) {
 				var autofleet = _tbotInstance.InstanceSettings.Defender.Autofleet;
 				int arriveIn = attack.ArriveIn;
 				if (FleetSaveRecheck.ShouldRecheck(arriveIn)) {
@@ -572,7 +584,7 @@ namespace Tbot.Workers {
 					arriveIn = recheck.ArriveIn;
 				}
 				int safetyMargin = FleetSaveRecheck.SafetyMarginSeconds(Random.Shared);
-				if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.Defender.Autofleet, "DelayFleetSaveIfImpactOccurLaterThanNextCheck") && (bool) _tbotInstance.InstanceSettings.Defender.Autofleet.DelayFleetSaveIfImpactOccurLaterThanNextCheck) {
+				if (AutofleetFlag("DelayFleetSaveIfImpactOccurLaterThanNextCheck", false)) {
 					try {
 					int intervalMax = (int) _tbotInstance.InstanceSettings.Defender.CheckIntervalMax;
 					int delayThreshold = intervalMax * 60;
