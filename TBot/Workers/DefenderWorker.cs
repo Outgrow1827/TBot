@@ -86,6 +86,8 @@ namespace Tbot.Workers {
 		}
 		// One extra check per delayed attack, so a late periodic check can never leave the fleetsave to the last seconds.
 		private readonly ConcurrentDictionary<int, bool> _scheduledChecks = new();
+		// Attacks whose fleetsave was postponed, keyed like _handledAttackIds. Not a "handled" mark.
+		private readonly ConcurrentDictionary<string, bool> _pendingFleetSaves = new();
 
 		// Settings are hand-edited JSON: "true" or "yes" where a boolean belongs must not throw, or HandleAttack sends no fleetsave at all.
 		private bool AutofleetFlag(string name, bool fallback) {
@@ -368,9 +370,12 @@ namespace Tbot.Workers {
 					if (nowUtc - kv.Value > _handledAttackTtl)
 						_handledAttackIds.TryRemove(kv.Key, out _);
 				}
-				if (attack != null && attack.ID != 0 &&
-					_handledAttackIds.TryGetValue($"{_tbotInstance.InstanceAlias}:{attack.ID}", out var seenAt) &&
-					(nowUtc - seenAt) <= _handledAttackTtl) {
+				string attackKey = $"{_tbotInstance.InstanceAlias}:{attack?.ID}";
+				DateTime seenAt = default;
+				bool seen = attack != null && attack.ID != 0 && _handledAttackIds.TryGetValue(attackKey, out seenAt);
+				// A postponed save leaves a pending mark; this run takes it over and decides again.
+				bool fleetSavePending = attack != null && _pendingFleetSaves.TryRemove(attackKey, out _);
+				if (attack != null && attack.ID != 0 && AttackDuplicateGuard.ShouldSkip(seen, seenAt, nowUtc, _handledAttackTtl, fleetSavePending)) {
 					DoLog(LogLevel.Information, $"Attack {attack.ID} already handled recently; skipping duplicate actions.");
 					return;
 				}
@@ -600,6 +605,7 @@ namespace Tbot.Workers {
 							if ((bool) _tbotInstance.InstanceSettings.Defender.TelegramMessenger.Active)
 								await _tbotInstance.SendTelegramMessage($"Delaying FleetSave on {attack.Destination.ToString()} arriving at {attack.ArrivalTime.ToString()}");
 							DoLog(LogLevel.Warning, $"Delaying FleetSave on {attack.Destination.ToString()} arriving at {attack.ArrivalTime.ToString()}");
+							_pendingFleetSaves[attackKey] = true;
 							ScheduleCheckBeforeImpact(attack.ID, arriveIn);
 							return;
 						} else {
