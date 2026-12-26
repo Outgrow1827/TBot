@@ -4,6 +4,13 @@ Log of changes in our fork. History below v3.5.0-beta4 is inherited from `ronnie
 
 ## [Unreleased]
 
+- **feat**: `Defender.UseCurrentCelestial` (off when absent) skips the routine celestial switching.
+- **feat**: `AutoFarm.CargoDiagnostics.Active` and `BlockFleetDispatch` (both off when absent) write a cargo trace to the log and can hold dispatch while tracing.
+- **fix**: a fleetsave postponed by `DelayFleetSaveIfImpactOccurLaterThanNextCheck` is no longer dropped as a duplicate attack; the Defender retries when no fleet left the planet.
+- **fix**: Defender alerts, attacker messages and SpyBack run once per attack, not at each re-check.
+- **fix**: Defender handles attacks soonest first and tolerates an empty attack list.
+- **fix**: `Autofleet` flags are read as true/false (any case, `1`/`0`) instead of a plain bool cast, so a hand-edited string no longer crashes the check.
+- **fix**: the AutoFarm dashboard shows `Attack sent` for a target that was blocked earlier and attacked later.
 - **remove**: `AutoFarm.FastFarmMaxCacheAgeDays`. The FastFarm cache of scanned systems and the cached report estimates no longer expire by age; the attack phase still aborts on reports older than `MaxReportAgeMinutesForAttack`.
 
 ## v3.5.0-beta12 — 2026-11-01 (Outgrow1827 fork)

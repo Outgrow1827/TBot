@@ -92,6 +92,7 @@ Detects incoming attacks and reacts.
 | `Autofleet.DelayFleetSaveIfImpactOccurLaterThanNextCheck` | Don't fleetsave immediately if the next scheduled check would already catch the impact in time. |
 | `Autofleet.MaxDelayMinutes` | Upper bound on that delay. |
 | `Autofleet.TelegramMessenger.Active` | Message when an auto-fleetsave happens. |
+| `UseCurrentCelestial` | Off when absent. `true` skips the routine celestial switching (fake activity, fleet refresh and celestial checks), so the Defender keeps working on the planet it is on. |
 | `AutoFleetJumpGate.Active` | Jump the fleet through a jumpgate to a safer moon instead of (or in addition to) fleetsaving. |
 | `AutoFleetJumpGate.Target` | Destination moon of the jump. |
 | `AutoFleetJumpGate.MinimumAmountOfShipsToBeLeftOnMoon.*` | Ships per type that must stay behind on the origin moon. |
@@ -273,6 +274,8 @@ Spies inactive players and attacks the profitable ones.
 | Field | Meaning |
 |---|---|
 | `Active` | Switch. |
+| `CargoDiagnostics.Active` | Off when absent. Writes one `CargoDiagnostic` line to the log at each cargo step (origin choice, final cargo count, dispatch). Nothing is written when off. |
+| `CargoDiagnostics.BlockFleetDispatch` | Off when absent. While `CargoDiagnostics.Active` is on, this stops AutoFarm fleets and cargo/probe builds, so the trace can be read without sending ships. Turn it off to attack again. |
 | `ExcludeMoons` | Skip moons as targets. |
 | `AcceptableFleetLossPercentage` | Maximum simulated combat-fleet loss accepted to still attack a defended target (`0` = only attack undefended targets). |
 | `MinLootToRiskRatio` | Minimum ratio of expected loot to simulated losses to still consider a defended target worth attacking. |
