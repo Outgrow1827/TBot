@@ -56,6 +56,16 @@ namespace Tbot.Workers {
 				if (isUnderAttack) {
 					DoLog(LogLevel.Warning, "ENEMY ACTIVITY!!!");
 					_tbotInstance.UserData.attacks = await _ogameService.GetAttacks() ?? new List<AttackerFleet>();
+						// Forget postponed saves and alert marks for attacks that are no longer listed.
+						var activeKeys = _tbotInstance.UserData.attacks.Select(a => $"{_tbotInstance.InstanceAlias}:{a.ID}").ToHashSet();
+						foreach (var key in _pendingFleetSaves.Keys.Where(k => !activeKeys.Contains(k)).ToArray()) {
+							_pendingFleetSaves.TryRemove(key, out _);
+							DoLog(LogLevel.Information, $"Delayed fleetsave cancelled: {key} is no longer listed.");
+						}
+						var activeIds = _tbotInstance.UserData.attacks.Select(a => a.ID).ToHashSet();
+						foreach (var id in _notifiedAttackIds.Keys.Where(i => !activeIds.Contains(i)).ToArray()) {
+							_notifiedAttackIds.TryRemove(id, out _);
+						}
 					StartAlarmIfNeeded(_tbotInstance.UserData.attacks.Select(a => a.ID).ToList());
 					foreach (AttackerFleet attack in _tbotInstance.UserData.attacks.OrderBy(a => a.ArriveIn)) {
 						await HandleAttack(attack);
