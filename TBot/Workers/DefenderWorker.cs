@@ -55,9 +55,9 @@ namespace Tbot.Workers {
 				DateTime time = await _tbotOgameBridge.GetDateTime();
 				if (isUnderAttack) {
 					DoLog(LogLevel.Warning, "ENEMY ACTIVITY!!!");
-					_tbotInstance.UserData.attacks = await _ogameService.GetAttacks();
+					_tbotInstance.UserData.attacks = await _ogameService.GetAttacks() ?? new List<AttackerFleet>();
 					StartAlarmIfNeeded(_tbotInstance.UserData.attacks.Select(a => a.ID).ToList());
-					foreach (AttackerFleet attack in _tbotInstance.UserData.attacks) {
+					foreach (AttackerFleet attack in _tbotInstance.UserData.attacks.OrderBy(a => a.ArriveIn)) {
 						await HandleAttack(attack);
 					}
 				} else {
