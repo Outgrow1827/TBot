@@ -48,8 +48,8 @@ namespace Tbot.Workers {
 			try {
 				DoLog(LogLevel.Information, "Checking attacks...");
 
-				await FakeActivity();
-				_tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
+				if (!UseCurrentCelestial) await FakeActivity();
+				if (!UseCurrentCelestial) _tbotInstance.UserData.fleets = await _fleetScheduler.UpdateFleets();
 				await _fleetScheduler.ReconcilePendingRecalls();
 				bool isUnderAttack = await _ogameService.IsUnderAttack();
 				DateTime time = await _tbotOgameBridge.GetDateTime();
@@ -80,7 +80,7 @@ namespace Tbot.Workers {
 				DateTime newTime = time.AddMilliseconds(interval);
 				ChangeWorkerPeriod(TimeSpan.FromMilliseconds(interval));
 				DoLog(LogLevel.Information, $"Next check at {newTime.ToString()}");
-				await _tbotOgameBridge.CheckCelestials();
+				if (!UseCurrentCelestial) await _tbotOgameBridge.CheckCelestials();
 			} catch (Exception e) {
 				DoLog(LogLevel.Warning, $"An error has occurred while checking for attacks: {e.Message}");
 				DoLog(LogLevel.Warning, $"Stacktrace: {e.StackTrace}");
@@ -89,7 +89,7 @@ namespace Tbot.Workers {
 				DateTime newTime = time.AddMilliseconds(interval);
 				ChangeWorkerPeriod(TimeSpan.FromMilliseconds(interval));
 				DoLog(LogLevel.Information, $"Next check at {newTime.ToString()}");
-				await _tbotOgameBridge.CheckCelestials();
+				if (!UseCurrentCelestial) await _tbotOgameBridge.CheckCelestials();
 			} finally {
 
 			}
@@ -100,6 +100,16 @@ namespace Tbot.Workers {
 		private readonly ConcurrentDictionary<string, bool> _pendingFleetSaves = new();
 		// Attacks already announced. The scheduled pre-impact check re-enters HandleAttack; alerts and messages to the attacker must go out once.
 		private readonly ConcurrentDictionary<int, bool> _notifiedAttackIds = new();
+		// Routine checks read the empire event list, which needs no cp. Off when the key is absent, so existing installs keep their behaviour.
+		private bool UseCurrentCelestial {
+			get {
+				dynamic defender = _tbotInstance.InstanceSettings.Defender;
+				if (!SettingsService.IsSettingSet(defender, "UseCurrentCelestial"))
+					return false;
+				object raw = defender["UseCurrentCelestial"];
+				return SettingFlag.Read(raw, false).Value;
+			}
+		}
 
 		// Settings are hand-edited JSON: "true" or "yes" where a boolean belongs must not throw, or HandleAttack sends no fleetsave at all.
 		private bool AutofleetFlag(string name, bool fallback) {
