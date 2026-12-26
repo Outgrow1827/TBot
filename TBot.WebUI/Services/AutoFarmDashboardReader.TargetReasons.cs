@@ -46,10 +46,11 @@ namespace TBot.WebUI.Services {
 		}
 
 		private static (string Label, string Detail) ResolveTargetReason(string state, string coordinate, int reportId, int? consumedReportId, ISet<int> consumedReportIds, Dictionary<string, BlacklistEntry> blacklist, Dictionary<string, string> logReasons) {
-			if (logReasons.TryGetValue(coordinate, out var loggedReason))
-				return (loggedReason, "Taken from the latest AutoFarm log");
+			// A target that was blocked earlier and attacked later must show the attack, not the stale log reason.
 			if (state == "AttackSent")
 				return ("Attack sent", "Fleet dispatch was recorded");
+			if (logReasons.TryGetValue(coordinate, out var loggedReason))
+				return (loggedReason, "Taken from the latest AutoFarm log");
 			if (blacklist.TryGetValue(coordinate, out var entry))
 				return ($"Blacklisted until {entry.ExpiresAtUtc.ToLocalTime():yyyy-MM-dd HH:mm}", $"Reason: {entry.Reason}");
 			if (reportId > 0 && ((consumedReportId.HasValue && consumedReportId.Value == reportId) || consumedReportIds.Contains(reportId)))
