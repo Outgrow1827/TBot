@@ -644,7 +644,14 @@ namespace Tbot.Workers {
 				}
 				try {
 					var minFlightTime = arriveIn + (arriveIn / 100 * 30) + (RandomizeHelper.CalcRandomInterval(IntervalType.SomeSeconds) / 1000);
-					await _fleetScheduler.AutoFleetSave(attackedCelestial, false, minFlightTime);
+					int fleetId = await _fleetScheduler.AutoFleetSaveWithResult(attackedCelestial, minFlightTime);
+					if (fleetId > 0) {
+						_pendingFleetSaves.TryRemove(attackKey, out _);
+					} else {
+						// Nothing left the planet: forget the attack so the next check tries again instead of waiting for the duplicate guard to expire.
+						_handledAttackIds.TryRemove(attackKey, out _);
+						DoLog(LogLevel.Error, $"Fleetsave for attack {attack.ID} was not sent; it will be retried at the next check.");
+					}
 				} catch (Exception e) {
 					DoLog(LogLevel.Error, $"Could not fleetsave: an exception has occurred: {e.Message}");
 					DoLog(LogLevel.Warning, $"Stacktrace: {e.StackTrace}");
