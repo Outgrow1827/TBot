@@ -70,7 +70,7 @@ namespace Tbot.Workers {
 						prediction.Time <= (long) _tbotInstance.InstanceSettings.AutoFarm.MaxFlightTime
 					)
 				) {
-					if (!AutoFarmCargoDiagnostics.BlocksDispatch(_tbotInstance) && SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "BuildCargos") && _tbotInstance.InstanceSettings.AutoFarm.BuildCargos == true) {
+					if (SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.AutoFarm, "BuildCargos") && _tbotInstance.InstanceSettings.AutoFarm.BuildCargos == true) {
 						if (_tbotInstance.UserData.isSleeping) {
 							_tbotInstance.log(LogLevel.Information, LogSender.AutoFarm, $"Skipping {tempCelestial.ToString()}: sleep mode active, not building {cargoShip.ToString()}.");
 							continue;

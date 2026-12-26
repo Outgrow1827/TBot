@@ -275,7 +275,7 @@ Spies inactive players and attacks the profitable ones.
 |---|---|
 | `Active` | Switch. |
 | `CargoDiagnostics.Active` | Off when absent. Writes one `CargoDiagnostic` line to the log at each cargo step (origin choice, final cargo count, dispatch). Nothing is written when off. |
-| `CargoDiagnostics.BlockFleetDispatch` | Off when absent. While `CargoDiagnostics.Active` is on, this stops AutoFarm fleets and cargo/probe builds, so the trace can be read without sending ships. Turn it off to attack again. |
+| `CargoDiagnostics.BlockFleetDispatch` | Off when absent. While `CargoDiagnostics.Active` is on, this stops AutoFarm fleets from being sent, so the trace can be read without sending ships. Ship and probe purchases are not affected. Turn it off to attack again. |
 | `ExcludeMoons` | Skip moons as targets. |
 | `AcceptableFleetLossPercentage` | Maximum simulated combat-fleet loss accepted to still attack a defended target (`0` = only attack undefended targets). |
 | `MinLootToRiskRatio` | Minimum ratio of expected loot to simulated losses to still consider a defended target worth attacking. |
