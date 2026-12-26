@@ -88,6 +88,8 @@ namespace Tbot.Workers {
 		private readonly ConcurrentDictionary<int, bool> _scheduledChecks = new();
 		// Attacks whose fleetsave was postponed, keyed like _handledAttackIds. Not a "handled" mark.
 		private readonly ConcurrentDictionary<string, bool> _pendingFleetSaves = new();
+		// Attacks already announced. The scheduled pre-impact check re-enters HandleAttack; alerts and messages to the attacker must go out once.
+		private readonly ConcurrentDictionary<int, bool> _notifiedAttackIds = new();
 
 		// Settings are hand-edited JSON: "true" or "yes" where a boolean belongs must not throw, or HandleAttack sends no fleetsave at all.
 		private bool AutofleetFlag(string name, bool fallback) {
@@ -393,7 +395,9 @@ namespace Tbot.Workers {
 				return;
 			}
 
-			Celestial attackedCelestial = _tbotInstance.UserData.celestials.Unique().FirstOrDefault(planet => planet.HasCoords(attack.Destination));
+			bool firstSeen = _notifiedAttackIds.TryAdd(attack.ID, true);
+
+				Celestial attackedCelestial = _tbotInstance.UserData.celestials.Unique().FirstOrDefault(planet => planet.HasCoords(attack.Destination));
 			if (attackedCelestial == null) {
 				DoLog(LogLevel.Warning, $"Unable to handle attack {attack.ID}: attacked celestial not found in account data.");
 				return;
@@ -449,9 +453,9 @@ namespace Tbot.Workers {
 			try {
 				if (attack.MissionType == Missions.MissileAttack) {
 					if ((bool) _tbotInstance.InstanceSettings.Defender.TelegramMessenger.Active) {
-						await _tbotInstance.SendTelegramMessage($"Player {attack.AttackerName} ({attack.AttackerID}) is attacking your planet {attack.Destination.ToString()} with IPM!");
+						if (firstSeen) await _tbotInstance.SendTelegramMessage($"Player {attack.AttackerName} ({attack.AttackerID}) is attacking your planet {attack.Destination.ToString()} with IPM!");
 					}
-					DoLog(LogLevel.Information, $"Player {attack.AttackerName} ({attack.AttackerID}) is attacking your planet {attack.Destination.ToString()} with IPM!");
+					if (firstSeen) DoLog(LogLevel.Information, $"Player {attack.AttackerName} ({attack.AttackerID}) is attacking your planet {attack.Destination.ToString()} with IPM!");
 					if (
 						!SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.Defender, "DefendFromMissiles") ||
 						(SettingsService.IsSettingSet(_tbotInstance.InstanceSettings.Defender, "DefendFromMissiles") && (bool) _tbotInstance.InstanceSettings.Defender.DefendFromMissiles)
@@ -536,23 +540,23 @@ namespace Tbot.Workers {
 			}
 
 			if ((bool) _tbotInstance.InstanceSettings.Defender.TelegramMessenger.Active) {
-				await _tbotInstance.SendTelegramMessage($"Player {attack.AttackerName} ({attack.AttackerID}) is attacking your planet {attack.Destination.ToString()} arriving at {attack.ArrivalTime.ToString()}");
+				if (firstSeen) await _tbotInstance.SendTelegramMessage($"Player {attack.AttackerName} ({attack.AttackerID}) is attacking your planet {attack.Destination.ToString()} arriving at {attack.ArrivalTime.ToString()}");
 				if (attack.Ships != null) { 
 					await Task.Delay(1000, _ct);
-					await _tbotInstance.SendTelegramMessage($"The attack is composed by: {attack.Ships.ToString()}");
+					if (firstSeen) await _tbotInstance.SendTelegramMessage($"The attack is composed by: {attack.Ships.ToString()}");
 				}
 			}
-			DoLog(LogLevel.Warning, $"Player {attack.AttackerName} ({attack.AttackerID}) is attacking your planet {attackedCelestial.ToString()} arriving at {attack.ArrivalTime.ToString()}");
+			if (firstSeen) DoLog(LogLevel.Warning, $"Player {attack.AttackerName} ({attack.AttackerID}) is attacking your planet {attackedCelestial.ToString()} arriving at {attack.ArrivalTime.ToString()}");
 			if (attack.Ships != null) {
 				await Task.Delay(1000, _ct);
-				DoLog(LogLevel.Warning, $"The attack is composed by: {attack.Ships.ToString()}");
+				if (firstSeen) DoLog(LogLevel.Warning, $"The attack is composed by: {attack.Ships.ToString()}");
 			}
 
-			if ((bool) _tbotInstance.InstanceSettings.Defender.SpyAttacker.Active) {
+			if ((bool) _tbotInstance.InstanceSettings.Defender.SpyAttacker.Active && firstSeen) {
 				await SpyBackAtOrigin(attackedCelestial, attack.Origin, attack);
 			}
 
-			if ((bool) _tbotInstance.InstanceSettings.Defender.MessageAttacker.Active) {
+			if (firstSeen && (bool) _tbotInstance.InstanceSettings.Defender.MessageAttacker.Active) {
 				try {
 					if (attack.AttackerID != 0) {
 						Random random = new();
