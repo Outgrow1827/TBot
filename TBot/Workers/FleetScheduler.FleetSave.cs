@@ -143,6 +143,20 @@ namespace Tbot.Workers {
 			}
 		}
 
+		private static readonly AsyncLocal<int[]> _sentFleetSlot = new();
+
+		// Same as AutoFleetSave, but returns the id of the fleet it sent, or 0 when none left the planet.
+		public async Task<int> AutoFleetSaveWithResult(Celestial celestial, long minDuration) {
+			var slot = new int[1];
+			_sentFleetSlot.Value = slot;
+			try {
+				await AutoFleetSave(celestial, false, minDuration);
+			} finally {
+				_sentFleetSlot.Value = null;
+			}
+			return slot[0];
+		}
+
 		public async Task AutoFleetSave(Celestial celestial, bool isSleepTimeFleetSave = false, long minDuration = 0, bool WaitFleetsReturn = false, Missions TelegramMission = Missions.None, bool fromTelegram = false, bool saveall = false, bool ignoreDeutReserve = false) {
 			DateTime departureTime = await _tbotOgameBridge.GetDateTime();
 			_tbotInstance.SleepDuration = minDuration;

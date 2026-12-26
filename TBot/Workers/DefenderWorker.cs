@@ -66,6 +66,9 @@ namespace Tbot.Workers {
 						foreach (var id in _notifiedAttackIds.Keys.Where(i => !activeIds.Contains(i)).ToArray()) {
 							_notifiedAttackIds.TryRemove(id, out _);
 						}
+					foreach (var id in _fleetSaveFailures.Keys.Where(i => !_tbotInstance.UserData.attacks.Any(a => a.ID == i)).ToArray()) {
+						_fleetSaveFailures.TryRemove(id, out _);
+					}
 					StartAlarmIfNeeded(_tbotInstance.UserData.attacks.Select(a => a.ID).ToList());
 					foreach (AttackerFleet attack in _tbotInstance.UserData.attacks.OrderBy(a => a.ArriveIn)) {
 						await HandleAttack(attack);
@@ -121,6 +124,26 @@ namespace Tbot.Workers {
 			if (result.Problem != null)
 				DoLog(LogLevel.Warning, $"Defender.Autofleet.{name}: {result.Problem}; using {fallback}.");
 			return result.Value;
+		}
+
+		// Failed fleetsave attempts per attack, capped by FleetSaveRetryPolicy.
+		private readonly ConcurrentDictionary<int, int> _fleetSaveFailures = new();
+
+		private void ScheduleRetryCheck(int attackId) {
+			_ = Task.Run(async () => {
+				try {
+					await Task.Delay(TimeSpan.FromSeconds(FleetSaveRetryPolicy.RetryDelaySeconds), _ct);
+					await WaitWorker();
+					try {
+						await Execute();
+					} finally {
+						ReleaseWorker();
+					}
+				} catch (OperationCanceledException) {
+				} catch (Exception e) {
+					DoLog(LogLevel.Warning, $"Fleetsave retry check for attack {attackId} failed: {e.Message}");
+				}
+			}, _ct);
 		}
 
 		private void ScheduleCheckBeforeImpact(int attackId, int arriveIn) {
@@ -644,7 +667,23 @@ namespace Tbot.Workers {
 				}
 				try {
 					var minFlightTime = arriveIn + (arriveIn / 100 * 30) + (RandomizeHelper.CalcRandomInterval(IntervalType.SomeSeconds) / 1000);
-					await _fleetScheduler.AutoFleetSave(attackedCelestial, false, minFlightTime);
+					int fleetId = await _fleetScheduler.AutoFleetSaveWithResult(attackedCelestial, minFlightTime);
+					if (fleetId > 0) {
+						_pendingFleetSaves.TryRemove(attackKey, out _);
+						_fleetSaveFailures.TryRemove(attack.ID, out _);
+					} else {
+						// Nothing left the planet. Keep the attack pending and retry on a short timer while it is still ahead, a few times at most.
+						int failures = _fleetSaveFailures.AddOrUpdate(attack.ID, 1, (_, n) => n + 1);
+						if (FleetSaveRetryPolicy.ShouldRetry(failures, arriveIn)) {
+							_handledAttackIds.TryRemove(attackKey, out _);
+							_pendingFleetSaves[attackKey] = true;
+							ScheduleRetryCheck(attack.ID);
+							DoLog(LogLevel.Warning, $"Fleetsave for attack {attack.ID} was not sent (attempt {failures}); retrying in {FleetSaveRetryPolicy.RetryDelaySeconds}s.");
+						} else {
+							_pendingFleetSaves.TryRemove(attackKey, out _);
+							DoLog(LogLevel.Error, $"Fleetsave for attack {attack.ID} was not sent after {failures} attempt(s), {arriveIn}s before impact: giving up.");
+						}
+					}
 				} catch (Exception e) {
 					DoLog(LogLevel.Error, $"Could not fleetsave: an exception has occurred: {e.Message}");
 					DoLog(LogLevel.Warning, $"Stacktrace: {e.StackTrace}");

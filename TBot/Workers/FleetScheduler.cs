@@ -79,6 +79,14 @@ namespace Tbot.Workers {
 			return result;
 		}
 		public async Task<int> SendFleet(Celestial origin, Ships ships, Coordinate destination, Missions mission, decimal speed, Resources payload = null, CharacterClass playerClass = CharacterClass.NoClass, bool force = false, bool allowSpeedReduction = false, long deutToLeave = 0) {
+			int result = await SendFleetInternal(origin, ships, destination, mission, speed, payload, playerClass, force, allowSpeedReduction, deutToLeave);
+			// Every fleetsave send goes through here, so the id of a sent fleet is recorded for AutoFleetSaveWithResult.
+			if (result.WasSent() && _sentFleetSlot.Value != null)
+				_sentFleetSlot.Value[0] = result;
+			return result;
+		}
+
+		private async Task<int> SendFleetInternal(Celestial origin, Ships ships, Coordinate destination, Missions mission, decimal speed, Resources payload, CharacterClass playerClass, bool force, bool allowSpeedReduction, long deutToLeave) {
 			_tbotInstance.log(LogLevel.Information, LogSender.FleetScheduler, $"Sending fleet from {origin.Coordinate.ToString()} to {destination.ToString()}. Mission: {mission.ToString()}. Speed: {(speed * 10).ToString()}% Ships: {ships.ToString()}");
 
 			if (playerClass == CharacterClass.NoClass)

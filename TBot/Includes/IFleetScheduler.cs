@@ -16,6 +16,7 @@ namespace Tbot.Includes {
 		Task ReconcilePendingRecalls();
 		Task AutoFleetSave(Celestial celestial, bool isSleepTimeFleetSave = false, long minDuration = 0, bool WaitFleetsReturn = false, Missions TelegramMission = Missions.None, bool fromTelegram = false, bool saveall = false, bool ignoreDeutReserve = false);
 		Task<int> SendFleet(Celestial origin, Ships ships, Coordinate destination, Missions mission, decimal speed, Resources payload = null, CharacterClass playerClass = CharacterClass.NoClass, bool force = false, bool allowSpeedReduction = false, long deutToLeave = 0);
+		Task<int> AutoFleetSaveWithResult(Celestial celestial, long minDuration);
 		Task CancelFleet(Fleet fleet);
 		Task<List<Fleet>> UpdateFleets();
 		void RetireFleet(object fleet);
